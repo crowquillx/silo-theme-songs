@@ -458,8 +458,16 @@ func (c *Client) addItem(ctx context.Context, inv *Inventory, id string, filesSe
 		}
 	}
 	matched := make(map[string]bool, len(membership))
+	// Catalog reads list the item's files from every library unless the Silo
+	// administrator turns on catalog.scope_versions_to_library. A catalog file
+	// the admin inventory places in another library belongs to that library's
+	// run, so it is not missing here.
+	elsewhere := map[string]bool{}
 	for _, f := range fs {
 		if f.LibraryID != lib.ID {
+			if f.LibraryID != "" {
+				elsewhere[f.ID] = true
+			}
 			continue
 		}
 		if filesSeen[f.ID] {
@@ -480,7 +488,7 @@ func (c *Client) addItem(ctx context.Context, inv *Inventory, id string, filesSe
 		inv.Files = append(inv.Files, m)
 	}
 	for id := range membership {
-		if !matched[id] {
+		if !matched[id] && !elsewhere[id] {
 			inv.Refusals[item.ID] = "catalog file missing from selected library admin inventory"
 			break
 		}

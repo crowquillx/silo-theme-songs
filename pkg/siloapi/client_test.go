@@ -221,12 +221,16 @@ func TestInventoryRefusesCatalogFileMissingFromSelectedLibrary(t *testing.T) {
 	for _, tc := range []struct {
 		name, kind, admin string
 		refuse            bool
+		files             int
 	}{
-		{"series missing page row", "series", "one", true},
-		{"series ID exists only in another library", "series", "foreign ID", true},
-		{"series ignores unrelated foreign row", "series", "complete plus foreign", false},
-		{"movie missing version", "movie", "one", true},
-		{"movie complete versions", "movie", "complete", false},
+		{"series missing page row", "series", "one", true, 0},
+		// Silo lists every library's files unless catalog.scope_versions_to_library is on.
+		{"series file stored in another library", "series", "foreign ID", false, 1},
+		{"series file with no library", "series", "unowned ID", true, 0},
+		{"series ignores unrelated foreign row", "series", "complete plus foreign", false, 2},
+		{"movie missing version", "movie", "one", true, 0},
+		{"movie version stored in another library", "movie", "foreign ID", false, 1},
+		{"movie complete versions", "movie", "complete", false, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -251,6 +255,8 @@ func TestInventoryRefusesCatalogFileMissingFromSelectedLibrary(t *testing.T) {
 						fmt.Fprintf(w, `{"items":[%s],"page":{"has_more":false}}`, first)
 					case "foreign ID":
 						fmt.Fprintf(w, `{"items":[%s,{"id":"two","library_id":"other","file_path":"/other/two.mkv"}],"page":{"has_more":false}}`, first)
+					case "unowned ID":
+						fmt.Fprintf(w, `{"items":[%s,{"id":"two","file_path":"/other/two.mkv"}],"page":{"has_more":false}}`, first)
 					case "complete plus foreign":
 						fmt.Fprintf(w, `{"items":[%s,{"id":"two","library_id":"selected","file_path":"/media/Show/two.mkv"},{"id":"foreign","library_id":"other","file_path":"/other/foreign.mkv"}],"page":{"has_more":false}}`, first)
 					case "complete":
@@ -273,8 +279,8 @@ func TestInventoryRefusesCatalogFileMissingFromSelectedLibrary(t *testing.T) {
 			if got := inv.Refusals["item"] != ""; got != tc.refuse {
 				t.Fatalf("refusal=%q, want refusal=%v", inv.Refusals["item"], tc.refuse)
 			}
-			if !tc.refuse && len(inv.Files) != 2 {
-				t.Fatalf("selected-library files = %d, want 2", len(inv.Files))
+			if !tc.refuse && len(inv.Files) != tc.files {
+				t.Fatalf("selected-library files = %d, want %d", len(inv.Files), tc.files)
 			}
 		})
 	}
