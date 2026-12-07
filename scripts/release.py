@@ -37,7 +37,7 @@ def main():
             archive.add('docs/validation.md', arcname='docs/validation.md')
     manifest['checksum'] = binaries['linux/amd64']['checksum']
     (dist / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
-    (dist / 'repository.json').write_text(json.dumps({'plugins': [{'manifest': manifest, 'repo_url': repo, 'binaries': binaries}]}, indent=2) + '\n')
+    (dist / 'repository.json').write_text(json.dumps({'plugins': [{'manifest': manifest, 'repo_url': repo, 'bundle_url': f'{repo}/releases/download/v{version}/plugin.sigstore.json', 'binaries': binaries}]}, indent=2) + '\n')
     for doc in ('LICENSE', 'README.md', 'THIRD_PARTY_NOTICES.md', 'config.example.json'):
         shutil.copyfile(doc, dist / doc)
     files = sorted(p for p in dist.iterdir() if p.is_file() and p.name != 'checksums.txt')
