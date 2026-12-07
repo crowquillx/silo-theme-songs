@@ -1,9 +1,11 @@
-Theme Songs v0.3.4
+Theme Songs v0.3.5
 
-Movies and shows stored in more than one library get themes again.
+Theme Songs runs every day on its own.
 
-- Silo lists an item's files from every library that holds it, unless an administrator turns on `catalog.scope_versions_to_library`. Theme Songs expected only the files of the library it was reading, so it refused a movie stored in both Movies and Animated Movies in both libraries, and did the same to a show whose episodes are split across libraries, with `catalog file missing from selected library admin inventory`. A file that Silo places in another library is now left to that library. A file Silo has no record of at all is still refused. Thanks to @ArmoiraglatZ (#16).
+- **Download Theme Songs** now has a default schedule: every day at 04:37 in the Silo server's time zone (its `TZ`, UTC in Silo's container). Before, Silo ran it only when Silo started unless you added a daily trigger, and the plugin's own daily timer stopped whenever Silo idled the plugin. A schedule you set yourself is kept. To change the time, open **Download Theme Songs** in **Administration → Scheduled Tasks** and choose **Edit Schedule**.
+- The setup steps no longer ask you to restart Silo or add a trigger: current Silo adds plugin tasks as soon as a plugin is installed.
+- Release binaries are signed with GitHub's build provenance attestation, so Silo shows the plugin as verified.
 
-Nothing needs to be changed after upgrading. The next full run picks up the items that were refused. For a run right away, choose **Download now** on the Theme Songs page.
+Requires a Silo server from October 21, 2026 or later; older servers refuse plugins that declare a default schedule.
 
 Linux amd64 and arm64 binaries and checksums are attached.
