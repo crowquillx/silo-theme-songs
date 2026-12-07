@@ -16,8 +16,8 @@
   "presentation": {
     "display_name": "Theme Songs",
     "summary": "Downloads theme songs for movies and series, with season openings and endings for anime from AnimeThemes.",
-    "description_markdown": "Downloads theme audio for movies and series from ThemerrDB, and opening and ending themes for anime series from AnimeThemes. Themes are saved as MP3 in each item's `theme-music` folder, leveled to the same volume, and existing themes are never replaced unless you ask for themes that don't match the settings to be downloaded again. Theme Songs runs when Silo starts and after Silo scans new items, and once a day while the plugin stays running.\n\nAnimeThemes was a separate plugin before version 0.2.0. Uninstall it after installing this version; Theme Songs keeps managing the themes it downloaded.",
-    "setup_markdown": "1. Create an API key in **Administration → API Keys**, paste it into **Silo API key** and save.\n2. Open **Theme Songs** in the admin menu. The first run starts shortly after, and the page lets you choose libraries.\n\nSilo writes themes into your media folders, so they must be writable. Silo's Docker Compose file mounts media read-only; remove `:ro` from the media volume and recreate the container. Restart Silo to see **Download Theme Songs** in **Scheduled Tasks**.\n\nThe daily run needs the plugin to stay running, and Silo stops the plugin when you save its settings. For a run every day, open **Download Theme Songs** in **Administration → Scheduled Tasks**, choose **Edit Schedule** and **Add Trigger**, set the trigger to **Daily** and save.\n\nOn Silo versions without plugin settings checks, **Check Connection** says connection checks are not supported for this plugin. That is not an error.",
+    "description_markdown": "Downloads theme audio for movies and series from ThemerrDB, and opening and ending themes for anime series from AnimeThemes. Themes are saved as MP3 in each item's `theme-music` folder, leveled to the same volume, and existing themes are never replaced unless you ask for themes that don't match the settings to be downloaded again. Theme Songs runs once a day and after Silo scans new items.\n\nAnimeThemes was a separate plugin before version 0.2.0. Uninstall it after installing this version; Theme Songs keeps managing the themes it downloaded.",
+    "setup_markdown": "1. Create an API key in **Administration → API Keys**, paste it into **Silo API key** and save.\n2. Open **Theme Songs** in the admin menu. The first run starts shortly after, and the page lets you choose libraries.\n\nSilo writes themes into your media folders, so they must be writable. Silo's Docker Compose file mounts media read-only; remove `:ro` from the media volume and recreate the container.\n\nSilo runs **Download Theme Songs** every day at 04:37 in the Silo server's time zone. To change that, open it in **Administration → Scheduled Tasks** and choose **Edit Schedule**.\n\nOn Silo versions without plugin settings checks, **Check Connection** says connection checks are not supported for this plugin. That is not an error.",
     "homepage_url": "https://github.com/crowquillx/silo-theme-songs",
     "source_url": "https://github.com/crowquillx/silo-theme-songs",
     "support_url": "https://github.com/crowquillx/silo-theme-songs/issues",
@@ -31,7 +31,13 @@
       "type": "scheduled_task.v1",
       "id": "sync",
       "display_name": "Download Theme Songs",
-      "description": "Downloads movie and series themes. Theme Songs also runs after library scans; add a daily trigger here for a run every day."
+      "description": "Downloads movie and series themes. Runs every day at 04:37 in the Silo server's time zone unless you change its schedule. Theme Songs also runs after library scans.",
+      "scheduled_task": {
+        "default_trigger": {
+          "type": "daily",
+          "time_of_day": "04:37"
+        }
+      }
     },
     {
       "type": "event_consumer.v1",

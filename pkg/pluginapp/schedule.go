@@ -21,13 +21,13 @@ import (
 // downloads included, does not count, so a run calls back into the host
 // every few minutes; see keepAlive.
 //
-// Silo registers plugin tasks only when it starts and runs them only at
-// startup unless an administrator adds a trigger, so the plugin also runs
-// itself: a full run when its settings change or the last full run is a day
-// old, and a run for new items after Silo scans a library. These runs need
-// the plugin process. Silo stops it when the settings are saved and starts it
-// again for the next task, event or page request, so only a trigger on Silo's
-// task guarantees a daily run.
+// The manifest gives the sync task a daily default schedule, which Silo runs
+// until an administrator sets another (Silo-Server/silo-server#3551). The
+// plugin also runs itself: a full run when its settings change or the last
+// full run is a day old, and a run for new items after Silo scans a library.
+// These runs need the plugin process. Silo stops it when the settings are
+// saved and starts it again for the next task, event or page request, so
+// Silo's daily task is what guarantees a run every day.
 
 const (
 	scheduleFile     = "schedule.json"
