@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/ProtonMail/go-crypto v1.5.2
-	github.com/Silo-Server/silo-plugin-sdk v0.32.0
+	github.com/Silo-Server/silo-plugin-sdk v0.40.0
 	github.com/hashicorp/go-hclog v1.6.3
 	google.golang.org/protobuf v1.36.11
 )

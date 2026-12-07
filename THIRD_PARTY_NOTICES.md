@@ -872,7 +872,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-## github.com/Silo-Server/silo-plugin-sdk v0.32.0
+## github.com/Silo-Server/silo-plugin-sdk v0.40.0
 
 LICENSE
 
