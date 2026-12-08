@@ -14,7 +14,7 @@ That's all. Theme Songs uses every movie and series library and runs on its own:
 
 Silo writes themes into your media folders, so they must be writable. Silo's Docker Compose file mounts media read-only. Remove `:ro` from the media volume and recreate the container. The Theme Songs page and every run say which library is read-only. Like Jellyfin's theme plugins, Theme Songs leaves the permissions of new themes and `theme-music` folders to Silo's umask, so with the usual umask of `022` other programs that read your media can read them.
 
-Anime lookups use the AnimeThemes GraphQL API at `graphql.animethemes.moe`, and anime audio comes from `a.animethemes.moe`.
+Anime lookups use the AnimeThemes GraphQL API at `graphql.animethemes.moe`, and anime audio comes from `a.animethemes.moe`. To find the anime in each season, the plugin downloads mapping data from GitHub once a day: [animap](https://github.com/cplieger/animap) first, with [AniBridge](https://github.com/anibridge/anibridge-mappings) and [Anime-Lists](https://github.com/Anime-Lists/anime-lists) as fallbacks. See [Anime mappings](#anime-mappings).
 
 The first theme that comes from YouTube installs yt-dlp and Deno in the plugin's state directory. This uses about 190 MB and needs access to GitHub. The plugin checks the yt-dlp release signature and the Deno checksum, and it checks for a new yt-dlp release once a day.
 
@@ -80,11 +80,24 @@ The old theme stays until its replacement is saved, so a failed download leaves 
 
 **ThemerrDB and YouTube settings** accept `url_overrides` (catalog item ID to a YouTube or direct audio URL), `direct_template`, `allowed_audio_hosts`, `yt_dlp`, `ffmpeg`, `js_runtime`, `max_bytes`, `timeout_seconds`, `types` (`movie`, `series`), `search_soundtrack`, `allow_covers` and `allow_instrumental`.
 
-**AnimeThemes settings** accept `manual_mappings` (`"tvdb_show:<id>:s<season>"` to AniDB IDs; an empty list turns a season off), `series_fallback` (catalog series ID to AniDB IDs, for a theme in the series folder), `selection_overrides`, `all_distinct`, `allow_overlap`, `mapping_update_hours`, `anibridge_url`, `anime_lists_url`, `audio_hosts` and `ffmpeg`.
+**AnimeThemes settings** accept `manual_mappings` (`"tvdb_show:<id>:s<season>"` to AniDB IDs; an empty list turns a season off), `series_fallback` (catalog series ID to AniDB IDs, for a theme in the series folder), `selection_overrides`, `all_distinct`, `allow_overlap`, `mapping_update_hours` (how often every mapping source is checked, default 24), `animap_url`, `anibridge_url`, `anime_lists_url`, `audio_hosts` and `ffmpeg`.
 
 **Writable roots and path mappings** accept `allowed_roots`, `path_mappings` (`[{"server": "/media", "local": "/mnt/media"}]`), `single_season_flat_fallback` and `destination_overrides`.
 
 Libraries built by the [ShokoAnime VFS](https://github.com/crowquillx/silo-shoko-plugin) plugin work without TVDB or TMDB IDs: each file name carries its AniDB anime as `[AniDB Anime=<id>]`, which identifies every season exactly. That plugin also copies the themes saved here back to your real media folders.
+
+### Anime mappings
+
+AnimeThemes looks up themes by AniDB anime, so each season is first mapped to the AniDB anime it holds. The first of these that answers is used:
+
+1. Shoko VFS file names (`[AniDB Anime=<id>]`).
+2. `manual_mappings`.
+3. [animap](https://github.com/cplieger/animap), by the series' TVDB ID: every AniDB anime whose regular episodes land on that TVDB season, in the order they start on it. Season 0 also gets anime whose specials land there. When animap places anime on the season, its answer stands.
+4. AniBridge, then Anime-Lists, by TVDB and TMDB ID. They answer as before whenever animap has no anime for the season.
+
+animap has no TMDB TV or IMDb IDs, so a series with only a TMDB ID is mapped by AniBridge and Anime-Lists.
+
+animap publishes a release about once a week. Every `mapping_update_hours` (24 by default) the plugin asks GitHub which release is the latest and downloads `animap.json` (about 11 MB) only when it changed. A download must match its published SHA-256 and pass the plugin's checks before it is used. The last good copy stays in the state directory, so a failed download or a restart keeps the copy in use and does not download it again early. A custom `animap_url` that is not a GitHub `releases/latest/download` link is checked with its `ETag` instead, and needs a `.sha256` file next to it. The Theme Songs page shows the animap release in use, how old it is and the last update error.
 
 Use separate movie or series folders, with `Season NN` or `Specials` folders inside series. Anime season themes go into those season folders. Media files may be symlinks, but the plugin never writes to a media folder that holds any other symlink. When it finds one, it reads the item's files from Silo again, since tools such as Shoko's VFS add episode symlinks during a long run. If Silo still does not list the symlink, the item is deferred and the next run checks it again.
 
@@ -110,7 +123,7 @@ The binary is `bin/plugin`. `bin/plugin preview CONFIG.json` and `bin/plugin syn
 
 - [ThemerrDB](https://github.com/LizardByte/ThemerrDB) for theme sources.
 - [AnimeThemes](https://animethemes.moe/) for anime theme metadata and audio.
-- [AniBridge](https://github.com/anibridge/anibridge-mappings) and [Anime-Lists](https://github.com/Anime-Lists/anime-lists) for anime mappings.
+- [animap](https://github.com/cplieger/animap), [AniBridge](https://github.com/anibridge/anibridge-mappings) and [Anime-Lists](https://github.com/Anime-Lists/anime-lists) for anime mappings. animap's data is made available under the [Open Database License (ODbL) 1.0](https://opendatacommons.org/licenses/odbl/1-0/) and its contents under the [Database Contents License (DbCL) 1.0](https://opendatacommons.org/licenses/dbcl/1-0/); see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md#animap-data) for its notice.
 - [yt-dlp](https://github.com/yt-dlp/yt-dlp), [Deno](https://deno.com/) and [FFmpeg](https://ffmpeg.org/) for audio extraction and conversion.
 - [Silo plugin SDK](https://github.com/Silo-Server/silo-plugin-sdk) for Silo integration.
 

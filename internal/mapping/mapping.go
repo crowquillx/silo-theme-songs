@@ -1,5 +1,6 @@
-// Package mapping resolves catalog seasons to AniDB works using AniBridge v3
-// and a separately indexed Anime-Lists fallback. It does not infer destinations.
+// Package mapping resolves catalog seasons to AniDB works using animap first,
+// then AniBridge v3, then a separately indexed Anime-Lists fallback. It does
+// not infer destinations.
 package mapping
 
 import (
@@ -16,7 +17,9 @@ import (
 
 const MaxSnapshotBytes = 64 << 20
 
-type Source struct{ Version, SHA256 string }
+// Source names the mapping data behind a result: Name is "animap",
+// "anibridge", "anime-lists" or "manual".
+type Source struct{ Name, Version, SHA256 string }
 type Span struct {
 	First, Last int
 	Open        bool
@@ -164,7 +167,7 @@ func ParseAniBridge(data []byte) (*Snapshot, error) {
 	if meta.Schema != "3" && !strings.HasPrefix(meta.Schema, "3.") {
 		return nil, fmt.Errorf("unsupported AniBridge schema %q", meta.Schema)
 	}
-	out := &Snapshot{Source: Source{Version: meta.Schema, SHA256: hash(data)}}
+	out := &Snapshot{Source: Source{Name: "anibridge", Version: meta.Schema, SHA256: hash(data)}}
 	for src, raw := range top {
 		if strings.HasPrefix(src, "$") {
 			continue
@@ -289,7 +292,7 @@ func ParseAnimeLists(data []byte) (*Snapshot, error) {
 	if doc.XMLName.Local != "anime-list" {
 		return nil, errors.New("expected anime-list root")
 	}
-	out := &Snapshot{Source: Source{Version: "anime-lists-xml-v1", SHA256: hash(data)}}
+	out := &Snapshot{Source: Source{Name: "anime-lists", Version: "anime-lists-xml-v1", SHA256: hash(data)}}
 	for _, a := range doc.Entries {
 		if !validID(a.AniDB) {
 			continue
@@ -390,10 +393,22 @@ func ParseAnimeLists(data []byte) (*Snapshot, error) {
 	return out, nil
 }
 
-type Resolver struct{ primary, fallback *Snapshot }
+type Resolver struct {
+	animap            *Animap
+	primary, fallback *Snapshot
+}
 
-func NewResolver(primary, fallback *Snapshot) *Resolver { return &Resolver{primary, fallback} }
-func covers(s Span, ep int) bool                        { return ep >= s.First && (s.Open || ep <= s.Last) }
+func NewResolver(primary, fallback *Snapshot) *Resolver {
+	return &Resolver{primary: primary, fallback: fallback}
+}
+
+// WithAnimap returns a resolver that asks animap before its snapshots.
+func (r *Resolver) WithAnimap(x *Animap) *Resolver {
+	out := *r
+	out.animap = x
+	return &out
+}
+func covers(s Span, ep int) bool { return ep >= s.First && (s.Open || ep <= s.Last) }
 func relevant(e edge, q Query) bool {
 	if e.provider != q.Provider || e.id != q.ID || e.season != q.Season {
 		return false
@@ -462,14 +477,20 @@ func resolveSnapshot(s *Snapshot, q Query, source string) Result {
 	return out
 }
 
-// Resolve uses manual IDs first, then AniBridge, then Anime-Lists only if
-// AniBridge has no candidate. A primary ambiguity never activates fallback.
+// Resolve uses manual IDs first, then animap for TVDB seasons and TMDB
+// movies, then AniBridge, then Anime-Lists only if AniBridge has no
+// candidate. A primary ambiguity never activates fallback. animap has no TMDB
+// TV ids, so TMDB seasons start at AniBridge.
+//
+// When animap places anime on a TVDB season, its answer is final. When it
+// places none there, AniBridge and Anime-Lists answer as they would without
+// it: a missing theme is worse than a doubtful one.
 func (r *Resolver) Resolve(q Query) Result {
-	if q.Provider != "tvdb_show" && q.Provider != "tmdb_show" || !validID(q.ID) || q.Season < 0 {
+	if q.Provider != "tvdb_show" && q.Provider != "tmdb_show" && q.Provider != "tmdb_movie" || !validID(q.ID) || q.Season < 0 {
 		return Result{Status: Missing, Reason: "invalid catalog coordinate"}
 	}
 	if len(q.ManualAniDBIDs) > 0 {
-		out := Result{Status: Resolved, Provenance: Source{Version: "manual"}}
+		out := Result{Status: Resolved, Provenance: Source{Name: "manual", Version: "manual"}}
 		seen := map[string]bool{}
 		for _, id := range q.ManualAniDBIDs {
 			if !validID(id) {
@@ -481,6 +502,15 @@ func (r *Resolver) Resolve(q Query) Result {
 			}
 		}
 		return out
+	}
+	if r.animap != nil && q.Provider != "tmdb_show" {
+		if out := r.animap.resolve(q); out.Status != Missing {
+			return out
+		}
+	}
+	if q.Provider == "tmdb_movie" {
+		// Only animap maps TMDB movies.
+		return Result{Status: Missing}
 	}
 	out := resolveSnapshot(r.primary, q, "anibridge")
 	if out.Status != Missing {

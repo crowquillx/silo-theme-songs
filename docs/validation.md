@@ -112,3 +112,15 @@ Fixture tests generate pink noise at quiet and loud levels as Ogg/Vorbis and MP3
 Fixture runs against the fake Silo cover replacing a theme after a volume change, with dry run first, replacing a changed source, keeping the old theme when the download fails, and removing a deselected anime ending while keeping a season's themes when nothing is selected. Engine tests cover removal, a changed file and an interrupted removal.
 
 Not yet checked against a live Silo server: whether Silo drops the old theme when it scans the `theme-music` folder after a removal. Until it does, Silo may list a theme whose file is gone.
+
+## animap mappings
+
+animap is now the first mapping source for TVDB seasons, ahead of AniBridge and Anime-Lists. On 2026-12-08 the plugin's parser read animap release `v2026.12.07` (11,206,115 bytes, built 2026-12-07, SHA-256 matching its `.sha256` file): 16,326 anime rows in about 0.2 seconds, indexed as 8,249 TVDB seasons with 10,135 anime placements and 4,629 TMDB movies, about 2.3 MB of heap. The same day's AniBridge v3 and Anime-Lists files were compared on every TVDB season any of the three maps:
+
+- Monogatari (TVDB 102261): seasons 1 to 6 map to AniDB 6327, 8658, 9183, 11350, 13033 and 18424. AniBridge alone left season 4 ambiguous (11350 as both regular and special episodes) and had no season 5, where Anime-Lists was ambiguous; animap maps both. Season 0 gets nine anime in episode order, AniBridge's eight plus 18424's special.
+- Attack on Titan (TVDB 267440): seasons 1 to 4 map to 9541; 10944; 13241 then 14444; 14977, 16177 then 17303, as AniBridge does. Season 0 adds the specials of 13241, 14444 and 14977.
+- Spirited Away (TMDB movie 129) maps to AniDB 112, as AniBridge's and Anime-Lists' raw data say. The plugin still gives movies ThemerrDB themes, so this lookup is not used yet.
+- 6,354 seasons give the same anime as before and 1,443 seasons only animap maps. 418 differ, mostly by specials animap places on season 0, and 34 that AniBridge left ambiguous now resolve.
+- 483 seasons animap has nothing for keep their current answer, 469 from AniBridge and 14 from Anime-Lists. The fallbacks answer unfiltered, even with anime that animap places on another season or states are not on TheTVDB, since a missing theme is worse than a doubtful one.
+
+Fixture tests cover two anime on one season in episode order, a target on another series, an Anime-Lists default, specials on season 0, a manual mapping winning, AniBridge and Anime-Lists answering unfiltered where animap places nothing, a missing or unreadable copy falling back to AniBridge, the release tag check, a checksum mismatch keeping the held copy, the `ETag` check for another URL, one check per interval across restarts, and refused files.

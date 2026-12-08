@@ -755,6 +755,13 @@ func (s *Server) Execute(ctx context.Context, mode string, only map[string][]str
 	if unwritable {
 		report.Errors = append(report.Errors, "Silo's Docker Compose file mounts media read-only; remove :ro from the media volume and recreate the container.")
 	}
+	if anime != nil {
+		if sr, ok := anime.provider.(StatusReporter); ok {
+			for _, text := range sr.Status() {
+				report.notice(text)
+			}
+		}
+	}
 	if mode == "sync" && report.State != "prerequisite_failed" && !(unwritable && only == nil) {
 		var libIDs []string
 		for _, lib := range selected {

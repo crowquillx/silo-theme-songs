@@ -461,6 +461,26 @@ func TestAnimeSeriesUseAnimeThemesAndOthersThemerrDB(t *testing.T) {
 	}
 }
 
+type statusProvider struct{ *fakeProvider }
+
+func (statusProvider) Status() []string { return []string{"Anime mappings: animap v2026.12.07"} }
+
+// The AnimeThemes provider's mapping status shows on the Theme Songs page.
+func TestAnimeMappingStatusIsANotice(t *testing.T) {
+	ctx := context.Background()
+	silo := newFakeSilo(t, "series")
+	silo.addSeries("series:western", "Western Show", "2")
+	general := &fakeProvider{staged: stagedAudio(t)}
+	s, cfg := newTestServer(t, silo, general, statusProvider{&fakeProvider{claims: map[string]bool{}}})
+	if e := s.ConfigureLocal(ctx, cfg); e != nil {
+		t.Fatal(e)
+	}
+	r := s.Execute(ctx, "preview", nil)
+	if strings.Join(r.Notices, "\n") != "Anime mappings: animap v2026.12.07" {
+		t.Fatalf("notices: %q", r.Notices)
+	}
+}
+
 func TestSeparateAnimeThemesPluginKeepsAnime(t *testing.T) {
 	ctx := context.Background()
 	silo := newFakeSilo(t, "series")
