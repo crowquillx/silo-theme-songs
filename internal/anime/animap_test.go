@@ -77,9 +77,9 @@ func TestAnimapComesFirstAndManualMappingsWin(t *testing.T) {
 		// animap's TVDB answer beats AniBridge's TVDB and TMDB answers.
 		{season("1000", "77", 1), mapping.Resolved, "animap", "200,100"},
 		{season("1000", "", 2), mapping.Resolved, "manual", "42"},
-		// animap places 700 on season 1, so AniBridge's TVDB and TMDB
-		// claims for season 2 are not used.
-		{season("4000", "88", 2), mapping.Missing, "animap", ""},
+		// animap places nothing on season 2, so AniBridge answers even
+		// though animap puts 700 on season 1.
+		{season("4000", "88", 2), mapping.Resolved, "anibridge", "700"},
 		{season("5000", "", 1), mapping.Resolved, "anibridge", "800"},
 		{season("", "77", 1), mapping.Resolved, "anibridge", "100"},
 	} {
@@ -88,8 +88,8 @@ func TestAnimapComesFirstAndManualMappingsWin(t *testing.T) {
 			t.Errorf("TVDB %s TMDB %s s%d = %s %q %q %v; want %s %q %q", tc.target.Item.TVDB, tc.target.Item.TMDB, tc.target.Season.Number, got.Status, got.Provenance.Name, ids(got), err, tc.status, tc.source, tc.ids)
 		}
 	}
-	if claimed, err := a.Claims(context.Background(), []pluginapp.Target{{Item: siloapi.Item{ID: "x", Type: "series", TVDB: "4000", TMDB: "88"}}, season("4000", "88", 2)}); err != nil || claimed {
-		t.Fatalf("claimed a series animap places elsewhere: %v %v", claimed, err)
+	if claimed, err := a.Claims(context.Background(), []pluginapp.Target{{Item: siloapi.Item{ID: "x", Type: "series", TVDB: "4000", TMDB: "88"}}, season("4000", "88", 2)}); err != nil || !claimed {
+		t.Fatalf("a fallback-mapped series was not claimed: %v %v", claimed, err)
 	}
 	status := strings.Join(a.Status(), "\n")
 	if !strings.Contains(status, "animap v2026.12.01, built 2026-12-01") || strings.Contains(status, "failed") {

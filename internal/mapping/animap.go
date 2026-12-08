@@ -32,20 +32,12 @@ type animapHit struct {
 	spans   []Span
 }
 
-// Placed kinds: an anime whose regular (and special) episodes animap states
-// in full, so a fallback that puts it somewhere animap does not is wrong.
-const (
-	placedRegular uint8 = 1 << iota
-	placedSpecial
-)
-
 // Animap is the compact index of an animap.json release.
 type Animap struct {
 	Source      Source
 	GeneratedAt time.Time
 	Rows        int
 	seasons     map[tvdbSeason][]animapHit
-	placed      map[int32]uint8
 	movies      map[int32][]int32
 }
 
@@ -86,7 +78,7 @@ func ParseAnimap(data []byte) (*Animap, error) {
 	if t, e := dec.Token(); e != nil || t != json.Delim('{') {
 		return nil, errors.New("animap: not a JSON object")
 	}
-	out := &Animap{Source: Source{Name: AnimapName, SHA256: hash(data)}, seasons: map[tvdbSeason][]animapHit{}, placed: map[int32]uint8{}, movies: map[int32][]int32{}}
+	out := &Animap{Source: Source{Name: AnimapName, SHA256: hash(data)}, seasons: map[tvdbSeason][]animapHit{}, movies: map[int32][]int32{}}
 	seen := map[string]bool{}
 	first := true
 	prev := int64(0)
@@ -214,9 +206,6 @@ func (x *Animap) add(row animapRow) error {
 			return fmt.Errorf("invalid last %s", k)
 		}
 	}
-	// unstated[k]: an episode of kind k has no statement on the row's series.
-	unstated := map[string]bool{}
-	runs := map[string]bool{}
 	for _, run := range row.Episodes {
 		if !slices.Contains(animapKinds, run.Kind) {
 			return fmt.Errorf("unknown kind %q", run.Kind)
@@ -224,7 +213,6 @@ func (x *Animap) add(row animapRow) error {
 		if !validNumber(run.Start) || !validNumber(run.End) || run.Start > run.End {
 			return fmt.Errorf("invalid run %d-%d", run.Start, run.End)
 		}
-		runs[run.Kind] = true
 		for _, m := range run.TMDBMovies {
 			if m < 1 || m > 1<<31-1 {
 				return errors.New("invalid TMDB movie")
@@ -239,9 +227,6 @@ func (x *Animap) add(row animapRow) error {
 		if run.TVDB == nil {
 			// No tvdb member: nothing stated on the row's series, or not on
 			// TheTVDB at all for a row with no series.
-			if row.TVDB != 0 {
-				unstated[run.Kind] = true
-			}
 			continue
 		}
 		if row.TVDB == 0 && len(*run.TVDB) == 0 {
@@ -270,18 +255,6 @@ func (x *Animap) add(row animapRow) error {
 			first := int(*t.Episode)
 			x.hit(tvdbSeason{int32(series), int32(*t.Season)}, int32(row.AniDB), run.Kind == "regular", t.Default != nil, Span{First: first, Last: first + int(run.End-run.Start)})
 		}
-	}
-	var placed uint8
-	for bit, kind := range map[uint8]string{placedRegular: "regular", placedSpecial: "special"} {
-		// Episodes 1 to last that no run names land nowhere; with AniDB's
-		// list held, so does any other number. Without a last, a list or a
-		// run, the row says nothing about the kind.
-		if !unstated[kind] && (row.Last[kind] > 0 || row.EpisodesListed || runs[kind]) {
-			placed |= bit
-		}
-	}
-	if placed != 0 {
-		x.placed[int32(row.AniDB)] = placed
 	}
 	return nil
 }
@@ -313,7 +286,7 @@ func mergeSpans(in []Span) []Span {
 }
 
 // resolve answers a TVDB season or a TMDB movie. Missing means animap places
-// nothing there; the caller decides whether a fallback may answer.
+// nothing there, and the fallbacks answer.
 func (x *Animap) resolve(q Query) Result {
 	out := Result{Status: Missing, Provenance: x.Source}
 	id, e := strconv.Atoi(q.ID)
@@ -346,32 +319,6 @@ func (x *Animap) resolve(q Query) Result {
 		out.Status = Resolved
 	}
 	return out
-}
-
-// screen drops fallback matches for anime animap places in full: animap
-// states where their episodes land, and it is not on this season.
-func (x *Animap) screen(r Result, season int) (Result, []string) {
-	need := placedRegular
-	if season == 0 {
-		need |= placedSpecial
-	}
-	var kept []Match
-	var dropped []string
-	for _, m := range r.Matches {
-		id, e := strconv.Atoi(m.AniDBID)
-		if e == nil && id > 0 && id <= 1<<31-1 && x.placed[int32(id)]&need == need {
-			if !slices.Contains(dropped, m.AniDBID) {
-				dropped = append(dropped, m.AniDBID)
-			}
-			continue
-		}
-		kept = append(kept, m)
-	}
-	if len(dropped) == 0 {
-		return r, nil
-	}
-	r.Matches = kept
-	return classify(r), dropped
 }
 
 // ParseSHA256Sidecar reads a "<hex>  <name>" checksum file.

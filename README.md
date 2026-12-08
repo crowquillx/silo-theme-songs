@@ -93,7 +93,7 @@ AnimeThemes looks up themes by AniDB anime, so each season is first mapped to th
 1. Shoko VFS file names (`[AniDB Anime=<id>]`).
 2. `manual_mappings`.
 3. [animap](https://github.com/cplieger/animap), by the series' TVDB ID: every AniDB anime whose regular episodes land on that TVDB season, in the order they start on it. Season 0 also gets anime whose specials land there. When animap places anime on the season, its answer stands.
-4. AniBridge, then Anime-Lists, by TVDB and TMDB ID. When animap has no anime for a TVDB season, these answer without the anime animap states are elsewhere or not on TheTVDB at all. If that leaves none, the season has no anime themes.
+4. AniBridge, then Anime-Lists, by TVDB and TMDB ID. They answer as before whenever animap has no anime for the season.
 
 animap has no TMDB TV or IMDb IDs, so a series with only a TMDB ID is mapped by AniBridge and Anime-Lists.
 

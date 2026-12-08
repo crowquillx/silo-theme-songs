@@ -455,12 +455,6 @@ func resolveSnapshot(s *Snapshot, q Query, source string) Result {
 		}
 		return strings.Compare(a.Scope, b.Scope)
 	})
-	return classify(out)
-}
-
-// classify sets a snapshot result's status from its matches.
-func classify(out Result) Result {
-	out.Status, out.Reason = Missing, ""
 	if len(out.Matches) == 0 {
 		return out
 	}
@@ -489,9 +483,8 @@ func classify(out Result) Result {
 // TV ids, so TMDB seasons start at AniBridge.
 //
 // When animap places anime on a TVDB season, its answer is final. When it
-// places none there, a fallback still answers, but not with anime whose
-// episodes animap places in full elsewhere or nowhere: if that leaves
-// nothing, the result is Missing with animap as its provenance.
+// places none there, AniBridge and Anime-Lists answer as they would without
+// it: a missing theme is worse than a doubtful one.
 func (r *Resolver) Resolve(q Query) Result {
 	if q.Provider != "tvdb_show" && q.Provider != "tmdb_show" && q.Provider != "tmdb_movie" || !validID(q.ID) || q.Season < 0 {
 		return Result{Status: Missing, Reason: "invalid catalog coordinate"}
@@ -519,27 +512,9 @@ func (r *Resolver) Resolve(q Query) Result {
 		// Only animap maps TMDB movies.
 		return Result{Status: Missing}
 	}
-	var screened []string
-	for _, v := range []struct {
-		s    *Snapshot
-		name string
-	}{{r.primary, "anibridge"}, {r.fallback, "anime-lists"}} {
-		out := resolveSnapshot(v.s, q, v.name)
-		if q.Provider == "tvdb_show" && r.animap != nil {
-			var dropped []string
-			out, dropped = r.animap.screen(out, q.Season)
-			for _, id := range dropped {
-				if !slices.Contains(screened, id) {
-					screened = append(screened, id)
-				}
-			}
-		}
-		if out.Status != Missing {
-			return out
-		}
+	out := resolveSnapshot(r.primary, q, "anibridge")
+	if out.Status != Missing {
+		return out
 	}
-	if len(screened) > 0 {
-		return Result{Status: Missing, Provenance: r.animap.Source, Reason: "animap places AniDB " + strings.Join(screened, ", ") + " elsewhere"}
-	}
-	return Result{Status: Missing}
+	return resolveSnapshot(r.fallback, q, "anime-lists")
 }

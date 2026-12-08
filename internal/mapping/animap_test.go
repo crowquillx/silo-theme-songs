@@ -63,12 +63,11 @@ func TestAnimapSeasonsMoviesAndFallbacks(t *testing.T) {
 		// A target on another series.
 		{"tvdb_show", "2000", 0, Resolved, "animap", "300"},
 		{"tvdb_show", "1000", 2, Resolved, "animap", "400"},
-		// animap states nothing for 500, so AniBridge may place it.
+		// Where animap places nothing, AniBridge and then Anime-Lists answer
+		// unfiltered, even with anime animap places on another season.
 		{"tvdb_show", "3000", 1, Resolved, "anibridge", "500"},
-		// animap places 700 on season 1 of 4000; AniBridge and Anime-Lists
-		// putting it on seasons 2 and 3 are not trusted.
-		{"tvdb_show", "4000", 2, Missing, "animap", ""},
-		{"tvdb_show", "4000", 3, Missing, "animap", ""},
+		{"tvdb_show", "4000", 2, Resolved, "anibridge", "700"},
+		{"tvdb_show", "4000", 3, Resolved, "anime-lists", "700"},
 		// animap knows nothing of 800.
 		{"tvdb_show", "5000", 1, Resolved, "anibridge", "800"},
 		// animap has no TMDB TV: AniBridge answers even for anime animap holds.

@@ -393,10 +393,6 @@ func (a *Adapter) resolve(t pluginapp.Target) (mapping.Result, error) {
 		// Season themes include every mapped cour. Target.Episodes can describe
 		// only the media currently present and must not narrow the season set.
 		got := r.Resolve(mapping.Query{Provider: p.kind, ID: p.id, Season: n})
-		if got.Status == mapping.Missing && got.Provenance.Name == mapping.AnimapName {
-			// animap places the fallbacks' anime elsewhere; trust it.
-			return got, nil
-		}
 		if got.Status != mapping.Missing {
 			results = append(results, got)
 		}
