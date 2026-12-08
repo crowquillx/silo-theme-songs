@@ -30,27 +30,57 @@ type ToolPaths struct {
 	JSRuntime string // deno[:path] or node[:path]; empty discovers a supported runtime
 }
 
-// bundledFFmpegDir is where Silo's Docker image installs jellyfin-ffmpeg.
-var bundledFFmpegDir = "/usr/lib/jellyfin-ffmpeg"
+// bundledFFmpegDirs are where Silo installs ffmpeg and ffprobe, in Silo's own
+// lookup order: Silo FFmpeg in current images, then jellyfin-ffmpeg in older
+// ones.
+var bundledFFmpegDirs = []string{"/opt/silo-ffmpeg/bin", "/usr/lib/jellyfin-ffmpeg"}
 
-// BundledTool returns the path of ffmpeg or ffprobe in Silo's Docker image.
-func BundledTool(name string) string { return filepath.Join(bundledFFmpegDir, name) }
+// BundledTool returns the path of ffmpeg or ffprobe in Silo's current Docker
+// image. DefaultTool falls back to older installs when it is missing.
+func BundledTool(name string) string { return filepath.Join(bundledFFmpegDirs[0], name) }
 
-// DefaultTool resolves an ffmpeg or ffprobe setting. An empty setting or the
-// bundled path uses Silo's copy, or name on PATH when that copy is missing. The
-// bare name uses PATH, or Silo's copy when PATH has none. Other paths are kept.
+// installedBundle returns the first of Silo's installs that has name, or "".
+func installedBundle(name string) string {
+	for _, dir := range bundledFFmpegDirs {
+		if path := filepath.Join(dir, name); isFile(path) {
+			return path
+		}
+	}
+	return ""
+}
+
+func isBundled(path, name string) bool {
+	for _, dir := range bundledFFmpegDirs {
+		if path == filepath.Join(dir, name) {
+			return true
+		}
+	}
+	return false
+}
+
+func isFile(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
+}
+
+// DefaultTool resolves an ffmpeg or ffprobe setting. An empty setting uses
+// Silo's copy (Silo FFmpeg, then jellyfin-ffmpeg), or name on PATH when Silo
+// has none. A bundled path is kept when present, so a setting saved before
+// Silo switched builds keeps working. The bare name uses PATH, or Silo's copy
+// when PATH has none. Other paths are kept.
 func DefaultTool(configured, name string) string {
-	bundled := BundledTool(name)
-	switch configured {
-	case name:
+	switch {
+	case configured == name:
 		if _, err := exec.LookPath(name); err != nil {
+			if bundled := installedBundle(name); bundled != "" {
+				return bundled
+			}
+		}
+	case configured == "" || isBundled(configured, name) && !isFile(configured):
+		if bundled := installedBundle(name); bundled != "" {
 			return bundled
 		}
-	case "", bundled:
-		if info, err := os.Stat(bundled); err != nil || info.IsDir() {
-			return name
-		}
-		return bundled
+		return name
 	}
 	return configured
 }

@@ -45,7 +45,7 @@ Only the API key is required. The settings form groups the rest:
 | Silo URL | Silo's internal API address |
 | Profile ID | The API key owner's primary profile |
 | Persistent state directory | `plugin-state/dev.crowquillx.theme-songs` in Silo's plugin cache directory, which is `/var/lib/silo/plugins` in Docker |
-| ffprobe path | `/usr/lib/jellyfin-ffmpeg/ffprobe`, then `ffprobe` on PATH |
+| ffprobe path | Silo's copy (`/opt/silo-ffmpeg/bin/ffprobe`, or `/usr/lib/jellyfin-ffmpeg/ffprobe` on older Silo images), then `ffprobe` on PATH |
 | Writable roots and path mappings (JSON) | The selected libraries' folders |
 | ThemerrDB and YouTube settings (JSON) | See below |
 | AnimeThemes settings (JSON) | See below |

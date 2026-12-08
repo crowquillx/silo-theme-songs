@@ -266,7 +266,7 @@
             "key": "ffprobe",
             "label": "ffprobe path",
             "control": 1,
-            "placeholder": "/usr/lib/jellyfin-ffmpeg/ffprobe, then PATH"
+            "placeholder": "Silo FFmpeg or jellyfin-ffmpeg, then PATH"
           },
           {
             "key": "destinations",
