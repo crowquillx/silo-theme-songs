@@ -5,6 +5,20 @@ from pathlib import Path
 import subprocess
 
 
+# animap.json is downloaded at run time, not shipped, but its ODbL notice is
+# kept here with the other attributions.
+ANIMAP_NOTICE = (
+    '\n## animap data\n\n'
+    'Theme Songs downloads [animap](https://github.com/cplieger/animap)\'s '
+    '`animap.json` at run time to map anime seasons to AniDB. It does not ship the data.\n\n'
+    '```text\n'
+    'animap is made available under the Open Database License (ODbL) 1.0; its contents under the Database Contents License (DbCL) 1.0. It contains information from AniDB (https://anidb.net): which episodes exist, with their kind, number and AniDB episode id, the anime types and MyAnimeList links, licensed under CC BY-NC-SA 4.0; the initial AniList links from anime-offline-database (https://github.com/cedya77/anime-offline-database), made available under the ODbL 1.0 and DbCL 1.0; the initial mappings from Anime-Lists (https://github.com/Anime-Lists/anime-lists); and AniList ids (https://anilist.co). This product uses the TMDB API but is not endorsed or certified by TMDB. TVDB series and episode ids are from TheTVDB (https://thetvdb.com).\n\n'
+    'ODbL 1.0: https://opendatacommons.org/licenses/odbl/1-0/\n'
+    'DbCL 1.0: https://opendatacommons.org/licenses/dbcl/1-0/\n'
+    '```\n'
+)
+
+
 def main():
     subprocess.run(['go', 'mod', 'download', 'all'], check=True)
     remaining = subprocess.check_output(['go', 'list', '-m', '-json', 'all'], text=True)
@@ -31,6 +45,7 @@ def main():
     go_root = Path(subprocess.check_output(['go', 'env', 'GOROOT'], text=True).strip())
     sections.append('\n## Go standard library\n\n```text\n'
                     + (go_root / 'LICENSE').read_text().rstrip() + '\n```\n')
+    sections.append(ANIMAP_NOTICE)
     rendered = ''.join(sections)
     Path('THIRD_PARTY_NOTICES.md').write_text(
         '\n'.join(line.rstrip() for line in rendered.splitlines()) + '\n')

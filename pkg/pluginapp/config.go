@@ -380,4 +380,10 @@ type Claimer interface {
 	Claims(context.Context, []Target) (bool, error)
 }
 
+// StatusReporter is implemented by the AnimeThemes provider. Status
+// describes the mapping data it uses, for the Theme Songs page.
+type StatusReporter interface {
+	Status() []string
+}
+
 type Factory func(Config) (Provider, error)
