@@ -405,6 +405,30 @@ type Planner interface {
 
 // StatusReporter is implemented by the AnimeThemes provider. Status
 // describes the mapping data it uses, for the Theme Songs page.
+
+// RunObserver is implemented by the ThemerrDB provider, which limits its
+// lookups per run. full marks a run over every selected item; complete marks
+// one that was not cut short.
+type RunObserver interface {
+	BeginRun(full bool)
+	EndRun(complete bool) error
+}
+
+// LookupUser is implemented by the ThemerrDB provider. UsesLookup reports
+// whether Select may have to ask an outside service about a target.
+type LookupUser interface {
+	UsesLookup(Target) bool
+}
+
+// Refresher is implemented by the ThemerrDB provider, whose links may be
+// days old. Refresh returns another candidate for a link that turned out
+// dead, or false when there is none.
+type Refresher interface {
+	Refresh(context.Context, Target, Candidate) (Candidate, bool)
+}
+
+// StatusReporter is implemented by both providers. Status describes the
+// state of their sources, for the Theme Songs page.
 type StatusReporter interface {
 	Status() []string
 }

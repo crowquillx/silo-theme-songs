@@ -281,3 +281,40 @@ func newTestServer(t *testing.T, silo *fakeSilo, general, anime Provider) (*Serv
 	cfg.BaseURL, cfg.APIKey, cfg.ProfileID, cfg.StateDir = silo.URL, "fixture-secret", "primary", t.TempDir()
 	return s, cfg
 }
+
+// lookupProvider is a general provider that asks an outside service.
+type lookupProvider struct {
+	fakeProvider
+	selects int
+	fresh   *Candidate
+	dead    string // the candidate ID whose download fails
+	runs    []bool
+	ended   []bool
+}
+
+func (p *lookupProvider) UsesLookup(t Target) bool { return t.Item.Title != "No lookup" }
+func (p *lookupProvider) BeginRun(full bool)       { p.runs = append(p.runs, full) }
+func (p *lookupProvider) EndRun(complete bool) error {
+	p.ended = append(p.ended, complete)
+	return nil
+}
+func (p *lookupProvider) Status() []string { return []string{"lookup status"} }
+
+func (p *lookupProvider) Select(ctx context.Context, t Target) ([]Candidate, error) {
+	p.selects++
+	return p.fakeProvider.Select(ctx, t)
+}
+
+func (p *lookupProvider) Fetch(ctx context.Context, c Candidate) (*provider.StagedAudio, error) {
+	if c.ID == p.dead {
+		return nil, &provider.Error{Code: provider.UnavailableMedia, Op: "fixture"}
+	}
+	return p.fakeProvider.Fetch(ctx, c)
+}
+
+func (p *lookupProvider) Refresh(_ context.Context, _ Target, c Candidate) (Candidate, bool) {
+	if p.fresh == nil {
+		return c, false
+	}
+	return *p.fresh, true
+}

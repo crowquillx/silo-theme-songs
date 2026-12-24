@@ -52,6 +52,17 @@ Only the API key is required. The settings form groups the rest:
 
 Theme Songs reads Silo's catalog as **Profile ID**, or the API key owner's primary profile. Silo hides titles from a profile that has a content rating limit, an advisory age limit or excluded tags, and those titles get no themes. Each run's report on the Theme Songs page names the limits when the profile has any.
 
+### ThemerrDB lookups
+
+Every run checks every item, but it asks ThemerrDB only about what may have changed. The links it finds are saved in the state directory.
+
+- A saved link is looked up again about once a week, or on every daily run with **Re-download themes that don't match these settings** on. A link whose video is gone is looked up again when its download fails.
+- When a run has about 40 or more movies, or series, without a saved link, it reads ThemerrDB's list of every movie or series it has, at most about once a day. Items that are not on the list have no theme. A theme added to ThemerrDB can therefore take until the next daily run to be found, even with **Download now**. Without a usable list, items are looked up one by one.
+- An item whose folders already hold theme audio you added is not looked up. It is reported as `preserved`, also when ThemerrDB has no theme for it.
+- When ThemerrDB does not answer twice in a row, a minute apart, the run stops asking and uses the saved links. The Theme Songs page says so, and the next run asks again.
+
+Links from `url_overrides` and `direct_template` always apply at once.
+
 ### Theme volume
 
 Sources release themes at very different volumes: an anime opening can be 10 dB or more louder than an old film score. **Theme volume** measures each download's loudness (EBU R128, in LUFS) and applies one fixed gain, so every theme plays at about the same level. The music's own dynamics stay intact. A theme that can't reach the level without its peaks going above −1 dBTP is raised only as far as it can go, so it stays a little quieter instead of being compressed or clipped.

@@ -704,6 +704,14 @@ func (s *Server) Execute(ctx context.Context, mode string, only map[string][]str
 			}
 		}
 	}
+	if o, ok := general.provider.(RunObserver); ok {
+		o.BeginRun(only == nil)
+		defer func() {
+			if e := o.EndRun(report.State != "cancelled" && !report.Partial); e != nil {
+				s.log.Warn("cannot save theme links", "error", e)
+			}
+		}()
+	}
 	read := map[string][]string{}
 	// unwritable marks a run that skipped a library Silo cannot write to.
 	// The fix is a setting outside Silo, so the run does not count as the
@@ -788,8 +796,8 @@ func (s *Server) Execute(ctx context.Context, mode string, only map[string][]str
 	if unwritable {
 		report.Errors = append(report.Errors, "Silo's Docker Compose file mounts media read-only; remove :ro from the media volume and recreate the container.")
 	}
-	if anime != nil {
-		if sr, ok := anime.provider.(StatusReporter); ok {
+	for _, src := range sources {
+		if sr, ok := src.provider.(StatusReporter); ok {
 			for _, text := range sr.Status() {
 				report.notice(text)
 			}
@@ -1030,6 +1038,17 @@ func (s *Server) processTarget(r *run, src *source, inv siloapi.Inventory, item 
 			return
 		}
 	}
+	if u, ok := src.provider.(LookupUser); ok && u.UsesLookup(target) {
+		if reasons := userAudio(store, dests); reasons != nil {
+			// No answer could lead to a download, so do not ask.
+			for i, dest := range dests {
+				out := row
+				out.Destination, out.Action, out.Reason = dest.ServerPath, "preserved", reasons[i]
+				report.add(out)
+			}
+			return
+		}
+	}
 	candidates, err := src.provider.Select(ctx, target)
 	if err != nil {
 		var review *provider.ReviewRequired
@@ -1066,7 +1085,7 @@ func (s *Server) processTarget(r *run, src *source, inv siloapi.Inventory, item 
 		return
 	}
 	for _, dest := range dests {
-		for _, candidate := range candidates {
+		for i, candidate := range candidates {
 			out := row
 			out.Destination = dest.ServerPath
 			out.Source = candidate.Provenance
@@ -1148,6 +1167,14 @@ func (s *Server) processTarget(r *run, src *source, inv siloapi.Inventory, item 
 			}
 			s.setProgress("%s: downloading %s", taskName(r.mode), item.Title)
 			staged, err := src.provider.Fetch(ctx, candidate)
+			if f, ok := src.provider.(Refresher); ok && provider.IsCode(err, provider.UnavailableMedia) {
+				if fresh, ok := f.Refresh(ctx, target, candidate); ok {
+					// The item's other folders get the new link too.
+					candidate, candidates[i] = fresh, fresh
+					stableID = sourceID(candidate)
+					staged, err = src.provider.Fetch(ctx, candidate)
+				}
+			}
 			if provider.IsCode(err, provider.ExtractorBroken) {
 				// Nothing was tried. Failed downloads are not saved, so the
 				// next full run tries this item again; runs for new items
