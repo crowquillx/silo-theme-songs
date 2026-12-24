@@ -773,6 +773,7 @@ func (s *Server) Execute(ctx context.Context, mode string, only map[string][]str
 				s.maintain(r, src, lib.ID)
 			}
 		}
+		inv.Index()
 		if anime != nil {
 			s.planAnime(r, inv, general, anime)
 		}
@@ -897,22 +898,18 @@ func managesItem(src *source, itemID string) bool {
 	if src == nil {
 		return false
 	}
-	for _, r := range src.engine.Records() {
-		if r.Destination.ItemID == itemID && r.Status != engine.Failed {
-			return true
-		}
-	}
-	return false
+	return src.engine.Manages(itemID)
 }
 
 // seasonTargets returns one target per season with episodes on disk.
 func seasonTargets(inv siloapi.Inventory, item siloapi.Item) []Target {
 	var targets []Target
+	files := inv.ItemFiles(item.ID)
 	for _, season := range inv.Seasons[item.ID] {
 		eps := []int{}
 		paths := []string{}
-		for _, f := range inv.Files {
-			if f.ItemID == item.ID && f.Season == season.Number {
+		for _, f := range files {
+			if f.Season == season.Number {
 				eps = append(eps, f.Episode)
 				paths = append(paths, f.Path)
 			}
@@ -931,17 +928,11 @@ func (s *Server) planAnime(r *run, inv siloapi.Inventory, general, anime *source
 	r.animeTargets = map[string][]Target{}
 	var plan []Target
 	if r.cfg.animeLibrary(inv.Library.ID) {
-		managed := map[string]bool{}
-		for _, record := range general.engine.Records() {
-			if record.Status != engine.Failed {
-				managed[record.Destination.ItemID] = true
-			}
-		}
 		for _, item := range inv.Items {
 			if r.ctx.Err() != nil {
 				return
 			}
-			if item.Type != "series" || managed[item.ID] || slices.Contains(r.cfg.ExcludeItems, item.ID) {
+			if item.Type != "series" || managesItem(general, item.ID) || slices.Contains(r.cfg.ExcludeItems, item.ID) {
 				continue
 			}
 			targets := append([]Target{{Item: item}}, seasonTargets(inv, item)...)
@@ -1056,7 +1047,11 @@ func (s *Server) processTarget(r *run, src *source, inv siloapi.Inventory, item 
 	}
 	profile, redownload := r.cfg.audioProfile(), r.cfg.redownload()
 	if src.anime && !redownload {
-		reportObsolete(report, store.Records(), dests, candidates)
+		var records []engine.Record
+		for _, d := range dests {
+			records = append(records, store.RecordsAt(d.LocalPath)...)
+		}
+		reportObsolete(report, records, dests, candidates)
 	}
 	if len(candidates) == 0 {
 		// Nothing selected can also mean a source lacks data for now, so
@@ -1081,7 +1076,7 @@ func (s *Server) processTarget(r *run, src *source, inv siloapi.Inventory, item 
 				continue
 			}
 			stableID := sourceID(candidate)
-			records := store.Records()
+			records := store.RecordsAt(dest.LocalPath)
 			// replaces says why a download replaces a managed theme.
 			replaces := ""
 			if !src.anime && changedSelection(records, dest, stableID) {
@@ -1140,7 +1135,7 @@ func (s *Server) processTarget(r *run, src *source, inv siloapi.Inventory, item 
 				report.add(out)
 				continue
 			}
-			if blocked(store.Records(), dest) {
+			if blocked(store.RecordsAt(dest.LocalPath), dest) {
 				out.Action = "destination_unconfirmed"
 				out.Reason = "waiting for Silo to list the previous theme in this folder"
 				report.add(out)
@@ -1203,7 +1198,7 @@ func (s *Server) processTarget(r *run, src *source, inv siloapi.Inventory, item 
 // every selected theme is saved there, so the folder is never left without
 // one. Protected, stale and unconfirmed themes are left alone.
 func (s *Server) removeMismatched(r *run, src *source, item siloapi.Item, season int, dest destinations.Destination, candidates []Candidate, profile string) {
-	records := src.engine.Records()
+	records := src.engine.RecordsAt(dest.LocalPath)
 	wanted := map[string]bool{}
 	for _, c := range candidates {
 		if c.ID == "" {

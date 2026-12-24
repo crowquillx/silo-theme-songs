@@ -21,7 +21,7 @@ const maxAttempts = 1000
 func (e *Engine) MarkAttempt(dest destinations.Destination, filename string, scanRequested bool) (Record, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	i := e.find(recordKey(Record{LibraryID: dest.LibraryID, LocalPath: dest.LocalPath, Filename: filename}))
+	i := e.find(Record{LibraryID: dest.LibraryID, LocalPath: dest.LocalPath, Filename: filename})
 	if i < 0 {
 		return Record{}, errors.New("unknown theme")
 	}
@@ -49,7 +49,7 @@ func (e *Engine) MarkDiscovered(dest destinations.Destination, filename, observe
 	if e.closed {
 		return Record{}, errors.New("engine closed")
 	}
-	i := e.find(recordKey(Record{LibraryID: dest.LibraryID, LocalPath: dest.LocalPath, Filename: filename}))
+	i := e.find(Record{LibraryID: dest.LibraryID, LocalPath: dest.LocalPath, Filename: filename})
 	if i < 0 {
 		return Record{}, errors.New("unknown theme")
 	}
@@ -121,8 +121,10 @@ func (e *Engine) Check(ctx context.Context, dest destinations.Destination) ([]Re
 		return nil, errors.New("engine closed")
 	}
 	hasRecords := false
-	for _, r := range e.state.Records {
-		if r.LibraryID == dest.LibraryID && r.LocalPath == dest.LocalPath && r.OwnerID == dest.OwnerID && r.Status != Failed {
+	at := e.at(dest.LocalPath)
+	for _, i := range at {
+		r := &e.state.Records[i]
+		if r.LibraryID == dest.LibraryID && r.OwnerID == dest.OwnerID && r.Status != Failed {
 			hasRecords = true
 			break
 		}
@@ -139,8 +141,9 @@ func (e *Engine) Check(ctx context.Context, dest destinations.Destination) ([]Re
 		return nil, err
 	}
 	var result []Record
-	for i, r := range e.state.Records {
-		if r.LibraryID != dest.LibraryID || r.LocalPath != dest.LocalPath || r.OwnerID != dest.OwnerID {
+	for _, i := range at {
+		r := e.state.Records[i]
+		if r.LibraryID != dest.LibraryID || r.OwnerID != dest.OwnerID {
 			continue
 		}
 		if r.Status != Failed && r.Status != Pending && r.Status != Removing {
@@ -299,7 +302,7 @@ func (e *Engine) Remove(ctx context.Context, rec Record) error {
 	if e.closed {
 		return errors.New("engine closed")
 	}
-	i := e.find(recordKey(rec))
+	i := e.find(rec)
 	if i < 0 {
 		return errors.New("unknown theme")
 	}
@@ -376,8 +379,10 @@ func (e *Engine) finishRemoval(ctx context.Context, i int) error {
 func (e *Engine) drop(i int) error {
 	old := slices.Clone(e.state.Records)
 	e.state.Records = slices.Delete(e.state.Records, i, i+1)
+	e.reindex()
 	if err := e.save(); err != nil {
 		e.state.Records = old
+		e.reindex()
 		return err
 	}
 	return nil

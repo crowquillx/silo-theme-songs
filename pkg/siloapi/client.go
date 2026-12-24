@@ -87,6 +87,8 @@ type Inventory struct {
 	// are in none of the fields above. The resolver finds their videos on
 	// disk as unknown ones, so a folder they share is still refused.
 	Unread []Unread
+
+	index *fileIndex // set by Index
 }
 
 // Unread is an item a library read had to leave out.
