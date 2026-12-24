@@ -210,6 +210,35 @@ func (d *Downloader) ytdlp(ctx context.Context) (path, version string, err error
 	return path, version, err
 }
 
+// toolFile identifies the file behind a tool's path, so a tool that is
+// replaced or updated is checked again.
+type toolFile struct {
+	name     string
+	size     int64
+	modified time.Time
+	inode    uint64
+}
+
+type checkedTool struct {
+	file    toolFile
+	version string
+}
+
+// checkedTools remembers tools that passed checkTool, by resolved path. Every
+// theme needs up to four of them, twice, and starting yt-dlp alone can take
+// half a second. Failed checks are never remembered.
+var checkedTools = struct {
+	sync.Mutex
+	byPath map[string]checkedTool
+}{byPath: map[string]checkedTool{}}
+
+// forgetTool makes the next use of a tool check it again.
+func forgetTool(path string) {
+	checkedTools.Lock()
+	defer checkedTools.Unlock()
+	delete(checkedTools.byPath, path)
+}
+
 func checkTool(ctx context.Context, path, name, arg string) (string, error) {
 	if path == "" {
 		return "", &Error{MissingTool, name}
@@ -222,6 +251,31 @@ func checkTool(ctx context.Context, path, name, arg string) (string, error) {
 	if err != nil || info.IsDir() || info.Mode()&0111 == 0 {
 		return "", &Error{MissingTool, name}
 	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	file := toolFile{name: name, size: info.Size(), modified: info.ModTime()}
+	if stat, ok := info.Sys().(*syscall.Stat_t); ok {
+		file.inode = uint64(stat.Ino)
+	}
+	checkedTools.Lock()
+	known, ok := checkedTools.byPath[resolved]
+	checkedTools.Unlock()
+	if ok && known.file == file {
+		return known.version, nil
+	}
+	version, err := toolVersion(ctx, resolved, name, arg)
+	if err != nil {
+		return "", err
+	}
+	checkedTools.Lock()
+	checkedTools.byPath[resolved] = checkedTool{file, version}
+	checkedTools.Unlock()
+	return version, nil
+}
+
+// toolVersion runs a tool and returns its version if it is recent enough.
+func toolVersion(ctx context.Context, resolved, name, arg string) (string, error) {
 	timeout, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	cmd := exec.Command(resolved, arg)
@@ -230,7 +284,7 @@ func checkTool(ctx context.Context, path, name, arg string) (string, error) {
 	output.max = 4096
 	cmd.Stdout = &output
 	cmd.Stderr = &limitedBuffer{max: 1024}
-	err = runBounded(timeout, cmd, "", 0)
+	err := runBounded(timeout, cmd, "", 0)
 	if ctx.Err() != nil {
 		return "", ctx.Err()
 	}
@@ -348,7 +402,7 @@ func (d *Downloader) Fetch(ctx context.Context, source Source) (_ *StagedAudio, 
 	}
 	gain := 0.0
 	if d.Loudness != 0 {
-		if gain, err = d.loudnessGain(jobCtx, path); err != nil {
+		if gain, err = d.loudnessGain(jobCtx, path, format); err != nil {
 			return nil, err
 		}
 	}
@@ -422,6 +476,13 @@ func (d *Downloader) extract(ctx context.Context, dir, raw string, max int64, to
 	// --max-downloads 1 returns 101 after a successful download. Accept that
 	// stop only here; Fetch still requires a complete, probed audio-only file.
 	if err := runBounded(ctx, cmd, dir, max*2+(1<<20), 101); err != nil {
+		var e *Error
+		if errors.As(err, &e) && (e.Code == MissingTool || e.Op == unexplainedFailure) {
+			// yt-dlp or its JavaScript runtime may no longer work.
+			_, runtime, _ := strings.Cut(tools.jsRuntimeArg, ":")
+			forgetTool(runtime)
+			forgetTool(cmd.Path)
+		}
 		return "", "", err
 	}
 	return extractedAudio(dir)
@@ -563,6 +624,9 @@ func (d *Downloader) probe(ctx context.Context, path, format string) (audioStrea
 		if ctx.Err() != nil {
 			return first, ctx.Err()
 		}
+		if IsCode(err, MissingTool) {
+			return first, err
+		}
 		return first, &Error{InvalidAudio, "ffprobe"}
 	}
 	var data struct {
@@ -611,10 +675,65 @@ const (
 	maxCut      = -40.0
 )
 
-// loudnessGain measures a validated local file with FFmpeg's EBU R128
-// loudnorm filter and returns the gain that brings it to d.Loudness.
-func (d *Downloader) loudnessGain(ctx context.Context, input string) (float64, error) {
-	filter := fmt.Sprintf("loudnorm=I=%.1f:TP=%.1f:print_format=json", d.Loudness, peakCeiling)
+// loudnormMargin is more than ebur128 and loudnorm differ by, in dB. The
+// largest difference seen is 0.19, partly from ebur128's single decimal.
+const loudnormMargin = 0.3
+
+// loudnessGain measures a validated local file (EBU R128) and returns the gain
+// that brings it to d.Loudness. FFmpeg's ebur128 filter does this several times
+// faster than loudnorm, which also computes a 192 kHz output. loudnorm measures
+// when ebur128 is missing or unreadable, and decides for an MP3 so close to
+// minGain that rounding could cause a needless re-encode.
+func (d *Downloader) loudnessGain(ctx context.Context, input, format string) (float64, error) {
+	gain, err := d.ebur128Gain(ctx, input)
+	if err == nil && (format != "mp3" || math.Abs(math.Abs(gain)-minGain) > loudnormMargin) {
+		return gain, nil
+	}
+	if ctx.Err() != nil || IsCode(err, MissingTool) {
+		return 0, err
+	}
+	return d.loudnormGain(ctx, input)
+}
+
+// ebur128Summary matches the totals ebur128 logs after the last frame.
+var ebur128Summary = regexp.MustCompile(`(?s)Integrated loudness:\s+I:\s+(\S+) LUFS.*True peak:\s+Peak:\s+(\S+) dBFS`)
+
+func (d *Downloader) ebur128Gain(ctx context.Context, input string) (float64, error) {
+	// framelog=verbose keeps the line per 100 ms out of the log.
+	log, err := d.measure(ctx, input, "ebur128=peak=true:framelog=verbose")
+	if err != nil {
+		return 0, err
+	}
+	m := ebur128Summary.FindSubmatch(log[max(0, bytes.LastIndex(log, []byte("Summary:"))):])
+	if m == nil {
+		return 0, &Error{InvalidAudio, "loudness analysis output"}
+	}
+	// ebur128's scale ends at 10 LUFS, which only broken audio reaches.
+	if i, err := strconv.ParseFloat(string(m[1]), 64); err != nil || i >= 9.9 {
+		return 0, &Error{InvalidAudio, "loudness analysis output"}
+	}
+	return normalizationGain(d.Loudness, string(m[1]), string(m[2]))
+}
+
+func (d *Downloader) loudnormGain(ctx context.Context, input string) (float64, error) {
+	log, err := d.measure(ctx, input, fmt.Sprintf("loudnorm=I=%.1f:TP=%.1f:print_format=json", d.Loudness, peakCeiling))
+	if err != nil {
+		return 0, err
+	}
+	start, end := bytes.LastIndexByte(log, '{'), bytes.LastIndexByte(log, '}')
+	var stats struct {
+		Integrated string `json:"input_i"`
+		TruePeak   string `json:"input_tp"`
+	}
+	if start < 0 || end < start || json.Unmarshal(log[start:end+1], &stats) != nil {
+		return 0, &Error{InvalidAudio, "loudness analysis output"}
+	}
+	return normalizationGain(d.Loudness, stats.Integrated, stats.TruePeak)
+}
+
+// measure decodes a validated local file through one audio filter and returns
+// FFmpeg's log.
+func (d *Downloader) measure(ctx context.Context, input, filter string) ([]byte, error) {
 	cmd := exec.Command(d.Tools.FFmpeg, "-nostdin", "-hide_banner", "-nostats", "-loglevel", "info", "-xerror", "-protocol_whitelist", "file,pipe", "-max_alloc", "67108864", "-probesize", "10000000", "-analyzeduration", "10000000", "-i", input, "-map", "0:a:0", "-vn", "-sn", "-dn", "-af", filter, "-f", "null", "-")
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=/nonexistent"}
 	var output limitedBuffer
@@ -623,27 +742,22 @@ func (d *Downloader) loudnessGain(ctx context.Context, input string) (float64, e
 	cmd.Stderr = &output
 	if err := runBounded(ctx, cmd, "", 0); err != nil {
 		if ctx.Err() != nil {
-			return 0, ctx.Err()
+			return nil, ctx.Err()
 		}
 		if IsCode(err, MissingTool) {
-			return 0, err
+			return nil, err
 		}
-		return 0, &Error{InvalidAudio, "loudness analysis"}
+		return nil, &Error{InvalidAudio, "loudness analysis"}
 	}
-	buf, overflow := output.snapshot()
-	start, end := bytes.LastIndexByte(buf, '{'), bytes.LastIndexByte(buf, '}')
-	var stats struct {
-		Integrated string `json:"input_i"`
-		TruePeak   string `json:"input_tp"`
+	log, overflow := output.snapshot()
+	if overflow {
+		return nil, &Error{InvalidAudio, "loudness analysis output"}
 	}
-	if overflow || start < 0 || end < start || json.Unmarshal(buf[start:end+1], &stats) != nil {
-		return 0, &Error{InvalidAudio, "loudness analysis output"}
-	}
-	return normalizationGain(d.Loudness, stats.Integrated, stats.TruePeak)
+	return log, nil
 }
 
-// normalizationGain returns the gain for loudnorm's measurements. Silence
-// measures as -inf and keeps its level.
+// normalizationGain returns the gain for measured loudness and true peak.
+// Silence measures as -inf, or as ebur128's floor of -70, and keeps its level.
 func normalizationGain(target float64, integrated, truePeak string) (float64, error) {
 	i, err := strconv.ParseFloat(integrated, 64)
 	if err != nil {
@@ -653,7 +767,7 @@ func normalizationGain(target float64, integrated, truePeak string) (float64, er
 	if err != nil {
 		return 0, &Error{InvalidAudio, "loudness analysis output"}
 	}
-	if math.IsInf(i, 0) || math.IsNaN(i) || i < -70 {
+	if math.IsInf(i, 0) || math.IsNaN(i) || i <= -70 {
 		return 0, nil
 	}
 	gain := target - i
@@ -740,6 +854,7 @@ func runBounded(ctx context.Context, cmd *exec.Cmd, dir string, maxSize int64, a
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		forgetTool(cmd.Path)
 		return &Error{MissingTool, "process start"}
 	}
 	done := make(chan error, 1)
@@ -761,6 +876,12 @@ func runBounded(ctx context.Context, cmd *exec.Cmd, dir string, maxSize int64, a
 				if errors.As(err, &exitError) {
 					for _, code := range acceptedExitCodes {
 						accepted = accepted || exitError.ExitCode() == code
+					}
+					// The dynamic loader and shell wrappers exit this way
+					// when the program itself cannot run.
+					if code := exitError.ExitCode(); !accepted && (code == 126 || code == 127) {
+						forgetTool(cmd.Path)
+						return &Error{MissingTool, "process start"}
 					}
 				}
 				if !accepted {
