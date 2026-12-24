@@ -1308,6 +1308,10 @@ func (s *Server) maintain(r *run, src *source, library string) {
 			}
 		}
 	}
+	if e := store.SaveStamps(); e != nil {
+		// The themes are fine; the next run only reads them in full again.
+		s.log.Warn("cannot save which themes were checked", "error", e)
+	}
 	s.checkDiscovery(r, src, library)
 }
 

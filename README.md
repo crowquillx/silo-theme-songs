@@ -105,6 +105,10 @@ Use separate movie or series folders, with `Season NN` or `Specials` folders ins
 
 A folder that holds a video Silo does not list for the item is left alone, since the plugin cannot tell what the video is. Files and folders Silo never scans do not count: hidden ones, whose names start with a dot, such as the `._` files macOS writes to network shares, the `@eaDir`, `#recycle`, `@Recycle`, `$RECYCLE.BIN` and `__MACOSX` folders, and anything Silo's `.nomedia`, `.ignore` and `.siloignore` files exclude. Only the containers Silo catalogs count as video, so DVD VOBs, disc images, RealMedia, `.strm` files and the clips in a Blu-ray `BDMV/STREAM` folder are not unknown videos. An item whose own folder Silo's ignore files exclude gets no themes, since Silo would never find them.
 
+### How themes are checked
+
+Every run checks that the themes it downloaded are still there and unchanged. It reads a theme in full when its size, inode or timestamps changed since the last full read, and otherwise about once a month (every 23 to 30 days). An edited, replaced or deleted theme is therefore noticed by the next run, while damage that leaves no trace in the file's metadata, such as a failing disk, can take a month to show up. A theme is always read in full before the plugin removes or replaces it.
+
 ### When Silo is slow to answer
 
 Each request to Silo's API may take 30 seconds; **Silo API timeout** in the advanced settings changes that, from 10 to 300. A request that times out is sent once more, and one that fails with a broken connection or HTTP 502, 503 or 504 up to twice more.
