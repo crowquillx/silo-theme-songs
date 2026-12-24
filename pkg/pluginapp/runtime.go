@@ -124,7 +124,8 @@ func (r *Report) finish() {
 	}
 	slices.SortStableFunc(r.Rows, func(a, b Row) int { return actionPriority(a.Action) - actionPriority(b.Action) })
 	if len(r.Rows) > displayRows {
-		r.Rows = r.Rows[:displayRows]
+		// A copy, so the kept report does not hold every row in memory.
+		r.Rows = slices.Clone(r.Rows[:displayRows])
 		r.Truncated = true
 	}
 }
@@ -187,6 +188,17 @@ type Server struct {
 	// keepAliveEvery while a run lasts; see hostKeepAlive.
 	keepAlive      func(context.Context) error
 	keepAliveEvery time.Duration
+	// libs is the last library list read from client, at libsAt, for the
+	// status page to show while Silo is slow to answer. libsRead is the page's
+	// read under way, if any.
+	libs     []siloapi.Library
+	libsAt   time.Time
+	libsRead *libraryRead
+	// pageWait is how long the status page waits for Silo's library list when
+	// it has an earlier one, and firstPageWait when it has none. The first
+	// list can take two requests, one for the profile, so firstPageWait still
+	// shows it when Silo needs a second for each.
+	pageWait, firstPageWait time.Duration
 }
 
 type job struct {
@@ -213,6 +225,8 @@ func New(m *pluginv1.PluginManifest, general, anime Factory) *Server {
 		legacyAnime:    legacyAnimeEnabled,
 		keepAlive:      hostKeepAlive,
 		keepAliveEvery: 5 * time.Minute,
+		pageWait:       300 * time.Millisecond,
+		firstPageWait:  3 * time.Second,
 	}
 	s.jobCtx, s.cancelJobs = context.WithCancel(context.Background())
 	return s
@@ -289,6 +303,7 @@ func (s *Server) unconfigure(problem error) error {
 	defer s.mu.Unlock()
 	err := s.closeSources()
 	s.client = nil
+	s.dropLibrariesLocked()
 	s.cfg = Config{}
 	s.configErr = problem
 	s.automateLocked()
@@ -360,6 +375,7 @@ func (s *Server) ConfigureLocal(ctx context.Context, cfg Config) error {
 	}
 	s.cfg = cfg
 	s.client = client
+	s.dropLibrariesLocked()
 	s.general = general
 	s.configErr = nil
 	if s.report.State == "not_configured" {
@@ -378,6 +394,7 @@ func (s *Server) Close() error {
 	defer s.work.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.dropLibrariesLocked()
 	return s.closeSources()
 }
 
@@ -658,6 +675,10 @@ func (s *Server) Execute(ctx context.Context, mode string, only map[string][]str
 		report.Errors = append(report.Errors, e.Error())
 		return
 	}
+	// The client cannot change during a run, as that needs s.work.
+	s.mu.Lock()
+	s.libs, s.libsAt = libs, time.Now().UTC()
+	s.mu.Unlock()
 	if limits, ok, e := api.ProfileLimits(ctx); e != nil {
 		s.log.Warn("profile limits unavailable", "error", e)
 	} else if ok && limits.Any() {

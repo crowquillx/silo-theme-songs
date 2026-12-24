@@ -32,7 +32,7 @@ Versions before 0.2.4 use the AnimeThemes JSON:API at `api.animethemes.moe`. It 
 
 Only the API key is required. The settings form groups the rest:
 
-- **Libraries.** **Skip these libraries** leaves libraries out; every other movie and series library is used, including new ones. **Only these libraries** limits runs to a list instead. The Theme Songs page has checkboxes that fill in **Skip these libraries** for you.
+- **Libraries.** **Skip these libraries** leaves libraries out; every other movie and series library is used, including new ones. **Only these libraries** limits runs to a list instead. The Theme Songs page has checkboxes that fill in **Skip these libraries** for you. When Silo is slow to answer, the page shows the last list it read and says how old it is.
 - **Downloads.** **Dry run** lists what would be downloaded without saving files. **Use AnimeThemes for anime** turns anime season themes on or off, with switches for openings, endings, spoiler themes and NSFW themes. **Suggest YouTube matches** searches YouTube when ThemerrDB has no theme and lists candidates on the Theme Songs page; nothing downloads until you save a URL for the item. **Theme volume** and **Re-download themes that don't match these settings** are described below.
 - **Advanced.** Leave these empty unless your setup differs from Silo's Docker image.
 
