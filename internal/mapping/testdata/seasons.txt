@@ -1,0 +1,67 @@
+both
+tvdb_show:10:s0 [] resolved anibridge "" 1:S[{1 2 false}]false
+tvdb_show:10:s0 [1] resolved anibridge "" 1:S[{1 2 false}]false
+tvdb_show:10:s1 [] resolved anibridge "" 1:R[{1 12 false}]false 2:R[{13 24 false}]false
+tvdb_show:10:s1 [1] resolved anibridge "" 1:R[{1 12 false}]false
+tvdb_show:10:s1 [12] resolved anibridge "" 1:R[{1 12 false}]false
+tvdb_show:10:s1 [13] resolved anibridge "" 2:R[{13 24 false}]false
+tvdb_show:10:s2 [] ambiguous anibridge "different AniDB entries cover the same catalog episodes" 3:R[{1 12 false}]false 4:R[{12 20 false}]false
+tvdb_show:10:s2 [1] resolved anibridge "" 3:R[{1 12 false}]false
+tvdb_show:10:s2 [12] ambiguous anibridge "different AniDB entries cover the same catalog episodes" 3:R[{1 12 false}]false 4:R[{12 20 false}]false
+tvdb_show:10:s2 [13] resolved anibridge "" 4:R[{12 20 false}]false
+tvdb_show:10:s3 [] ambiguous anime-lists "different AniDB entries cover the same catalog episodes" 20:R[{1 12 false}]true 21:R[{13 24 false}]true 22:R[{13 24 false}]true 23:R[{25 0 true} {31 0 true}]true
+tvdb_show:10:s3 [1] resolved anime-lists "" 20:R[{1 12 false}]true
+tvdb_show:10:s3 [12] resolved anime-lists "" 20:R[{1 12 false}]true
+tvdb_show:10:s3 [13] ambiguous anime-lists "different AniDB entries cover the same catalog episodes" 21:R[{13 24 false}]true 22:R[{13 24 false}]true
+tvdb_show:10:s3 [25 99] resolved anime-lists "" 23:R[{25 0 true} {31 0 true}]true
+tvdb_show:11:s0 [] resolved anime-lists "" 24:S[{3 3 false} {4 4 false}]false
+tvdb_show:11:s1 [] resolved anibridge "" 5:R[{1 0 true}]true
+tvdb_show:11:s1 [1] resolved anibridge "" 5:R[{1 0 true}]true
+tvdb_show:11:s1 [12] resolved anibridge "" 5:R[{1 0 true}]true
+tvdb_show:11:s1 [13] resolved anibridge "" 5:R[{1 0 true}]true
+tvdb_show:11:s1 [25 99] resolved anibridge "" 5:R[{1 0 true}]true
+tvdb_show:11:s4 [] ambiguous anime-lists "different AniDB entries cover the same catalog episodes" 24:R[{1 20 false}]true 25:R[{1 12 false}]false 26:R[{21 0 true}]true
+tvdb_show:11:s4 [1] ambiguous anime-lists "different AniDB entries cover the same catalog episodes" 24:R[{1 20 false}]true 25:R[{1 12 false}]false
+tvdb_show:11:s4 [12] ambiguous anime-lists "different AniDB entries cover the same catalog episodes" 24:R[{1 20 false}]true 25:R[{1 12 false}]false
+tvdb_show:11:s4 [13] resolved anime-lists "" 24:R[{1 20 false}]true
+tvdb_show:11:s4 [25 99] resolved anime-lists "" 26:R[{21 0 true}]true
+tvdb_show:11:s5 [] resolved anime-lists "" 24:R[{7 12 false}]false
+tvdb_show:11:s5 [12] resolved anime-lists "" 24:R[{7 12 false}]false
+tvdb_show:012:s1 [] resolved anibridge "" 7:O[{1 3 false}]true
+tvdb_show:012:s1 [1] resolved anibridge "" 7:O[{1 3 false}]true
+tvdb_show:13:s1 [] resolved anime-lists "" 29:R[{6 0 true}]true
+tvdb_show:13:s1 [12] resolved anime-lists "" 29:R[{6 0 true}]true
+tvdb_show:13:s1 [13] resolved anime-lists "" 29:R[{6 0 true}]true
+tvdb_show:13:s1 [25 99] resolved anime-lists "" 29:R[{6 0 true}]true
+tmdb_show:10:s1 [] resolved anibridge "" 6:R[{1 12 false}]false
+tmdb_show:10:s1 [1] resolved anibridge "" 6:R[{1 12 false}]false
+tmdb_show:10:s1 [12] resolved anibridge "" 6:R[{1 12 false}]false
+tmdb_show:12:s1 [] resolved anibridge "" 6:R[{3 10 false}]true
+tmdb_show:12:s2 [] resolved anime-lists "" 23:R[{1 0 true}]true
+tmdb_show:12:s2 [1] resolved anime-lists "" 23:R[{1 0 true}]true
+tmdb_show:12:s2 [12] resolved anime-lists "" 23:R[{1 0 true}]true
+tmdb_show:12:s2 [13] resolved anime-lists "" 23:R[{1 0 true}]true
+tmdb_show:12:s2 [25 99] resolved anime-lists "" 23:R[{1 0 true}]true
+anime-lists
+tvdb_show:10:s3 [] ambiguous anime-lists "different AniDB entries cover the same catalog episodes" 20:R[{1 12 false}]true 21:R[{13 24 false}]true 22:R[{13 24 false}]true 23:R[{25 0 true} {31 0 true}]true
+tvdb_show:10:s3 [1] resolved anime-lists "" 20:R[{1 12 false}]true
+tvdb_show:10:s3 [12] resolved anime-lists "" 20:R[{1 12 false}]true
+tvdb_show:10:s3 [13] ambiguous anime-lists "different AniDB entries cover the same catalog episodes" 21:R[{13 24 false}]true 22:R[{13 24 false}]true
+tvdb_show:10:s3 [25 99] resolved anime-lists "" 23:R[{25 0 true} {31 0 true}]true
+tvdb_show:11:s0 [] resolved anime-lists "" 24:S[{3 3 false} {4 4 false}]false
+tvdb_show:11:s4 [] ambiguous anime-lists "different AniDB entries cover the same catalog episodes" 24:R[{1 20 false}]true 25:R[{1 12 false}]false 26:R[{21 0 true}]true
+tvdb_show:11:s4 [1] ambiguous anime-lists "different AniDB entries cover the same catalog episodes" 24:R[{1 20 false}]true 25:R[{1 12 false}]false
+tvdb_show:11:s4 [12] ambiguous anime-lists "different AniDB entries cover the same catalog episodes" 24:R[{1 20 false}]true 25:R[{1 12 false}]false
+tvdb_show:11:s4 [13] resolved anime-lists "" 24:R[{1 20 false}]true
+tvdb_show:11:s4 [25 99] resolved anime-lists "" 26:R[{21 0 true}]true
+tvdb_show:11:s5 [] resolved anime-lists "" 24:R[{7 12 false}]false
+tvdb_show:11:s5 [12] resolved anime-lists "" 24:R[{7 12 false}]false
+tvdb_show:13:s1 [] resolved anime-lists "" 29:R[{6 0 true}]true
+tvdb_show:13:s1 [12] resolved anime-lists "" 29:R[{6 0 true}]true
+tvdb_show:13:s1 [13] resolved anime-lists "" 29:R[{6 0 true}]true
+tvdb_show:13:s1 [25 99] resolved anime-lists "" 29:R[{6 0 true}]true
+tmdb_show:12:s2 [] resolved anime-lists "" 23:R[{1 0 true}]true
+tmdb_show:12:s2 [1] resolved anime-lists "" 23:R[{1 0 true}]true
+tmdb_show:12:s2 [12] resolved anime-lists "" 23:R[{1 0 true}]true
+tmdb_show:12:s2 [13] resolved anime-lists "" 23:R[{1 0 true}]true
+tmdb_show:12:s2 [25 99] resolved anime-lists "" 23:R[{1 0 true}]true

@@ -19,12 +19,12 @@ func TestMappingCooldownAcrossStores(t *testing.T) {
 	}))
 	defer srv.Close()
 	first := NewStore(srv.Client())
-	if _, err := first.fetch(context.Background(), srv.URL+"/mapping"); err == nil || !strings.Contains(err.Error(), "retry later") {
+	if _, err := first.get(context.Background(), srv.URL+"/mapping", getOptions{}); err == nil || !strings.Contains(err.Error(), "retry later") {
 		t.Fatalf("first fetch: %v", err)
 	}
 	second := NewStore(srv.Client())
 	started := time.Now()
-	if _, err := second.fetch(context.Background(), srv.URL+"/mapping"); err == nil || !strings.Contains(err.Error(), "retry later") {
+	if _, err := second.get(context.Background(), srv.URL+"/mapping", getOptions{}); err == nil || !strings.Contains(err.Error(), "retry later") {
 		t.Fatalf("second fetch: %v", err)
 	}
 	if calls.Load() != 1 || time.Since(started) > time.Second {
@@ -45,9 +45,9 @@ func TestMappingRedirectHopIsPaced(t *testing.T) {
 	defer srv.Close()
 	store := NewStore(srv.Client())
 	started := time.Now()
-	data, err := store.fetch(context.Background(), srv.URL+"/from")
-	if err != nil || string(data) != "snapshot" || calls.Load() != 2 {
-		t.Fatalf("redirect: data=%s calls=%d err=%v", data, calls.Load(), err)
+	got, err := store.get(context.Background(), srv.URL+"/from", getOptions{})
+	if err != nil || string(got.data) != "snapshot" || calls.Load() != 2 {
+		t.Fatalf("redirect: data=%s calls=%d err=%v", got.data, calls.Load(), err)
 	}
 	if elapsed := time.Since(started); elapsed < 900*time.Millisecond {
 		t.Fatalf("redirect bypassed origin pacing: %s", elapsed)

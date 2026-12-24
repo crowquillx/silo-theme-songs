@@ -2,11 +2,12 @@
 package anime
 
 import (
+	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -51,17 +52,43 @@ type Adapter struct {
 	downloader  *provider.Downloader
 	mu          sync.Mutex
 	lastRefresh time.Time
-	// animap is the held animap copy's state, saved as animapMetaFile.
-	animap mapping.AnimapMeta
-	// failed holds each fallback source's last update error.
-	failed map[string]string
+	// sources are the mapping sources in the order they answer.
+	sources []*source
 }
 
-// animap's copy and its state live beside the other mapping caches.
-const (
-	animapFile     = "animap.json"
-	animapMetaFile = "animap-meta.json"
-)
+// source is one mapping source. Its last good copy and that copy's state are
+// saved in the state directory.
+type source struct {
+	name, file, metaFile, url string
+	// parse installs a copy and returns when it was built, if it says so.
+	parse  func(data []byte, tag string) (time.Time, error)
+	update func(ctx context.Context, url string, held mapping.Meta) (mapping.Meta, []byte, error)
+	meta   mapping.Meta
+	// opened is set once the saved copy was read, loaded once a copy is
+	// installed.
+	opened, loaded bool
+	// unsaved is a new copy, and unsavedMeta a new state, not yet on disk.
+	unsaved     []byte
+	unsavedMeta bool
+	saveError   error
+}
+
+func newSources(m *mapping.Store, cfg ProviderConfig) []*source {
+	return []*source{
+		{name: mapping.AnimapName, file: "animap.json", metaFile: "animap-meta.json", url: cmp.Or(cfg.AnimapURL, mapping.DefaultAnimapURL), update: m.UpdateAnimap,
+			parse: func(data []byte, tag string) (time.Time, error) {
+				x, e := m.LoadAnimap(data, tag)
+				if e != nil {
+					return time.Time{}, e
+				}
+				return x.GeneratedAt, nil
+			}},
+		{name: "anibridge", file: "anibridge-v3.json", metaFile: "anibridge-meta.json", url: cmp.Or(cfg.AniBridgeURL, mapping.DefaultAniBridgeURL), update: m.UpdateAniBridge,
+			parse: func(data []byte, _ string) (time.Time, error) { _, e := m.LoadAniBridge(data); return time.Time{}, e }},
+		{name: "anime-lists", file: "anime-lists.xml", metaFile: "anime-lists-meta.json", url: cmp.Or(cfg.AnimeListsURL, mapping.DefaultAnimeListsURL), update: m.UpdateAnimeLists,
+			parse: func(data []byte, _ string) (time.Time, error) { _, e := m.LoadAnimeLists(data); return time.Time{}, e }},
+	}
+}
 
 // New is the pluginapp.Factory for this binary. The parent supplies persistent
 // stateDir and validates destination ownership before publishing staged audio.
@@ -103,64 +130,87 @@ func New(c pluginapp.Config) (pluginapp.Provider, error) {
 		return nil, e
 	}
 	m := mapping.NewStore(nil)
-	meta := loadAnimap(m, c.StateDir)
-	for _, v := range []struct {
-		name string
-		load func([]byte) (mapping.Source, error)
-	}{{"anibridge-v3.json", m.LoadAniBridge}, {"anime-lists.xml", m.LoadAnimeLists}} {
-		data, e := readCached(filepath.Join(c.StateDir, v.name))
-		if e == nil {
-			if _, e = v.load(data); e != nil {
-				return nil, fmt.Errorf("cached %s: %w", v.name, e)
-			}
-		} else if !os.IsNotExist(e) {
-			return nil, e
-		}
+	sources := newSources(m, cfg)
+	for _, v := range sources {
+		v.readMeta(c.StateDir)
 	}
-	return &Adapter{config: cfg, stateDir: c.StateDir, mapping: m, animap: meta, failed: map[string]string{}, themes: animethemes.NewClient(nil), downloader: &provider.Downloader{Tools: provider.ToolPaths{FFprobe: provider.DefaultTool(c.FFprobe, "ffprobe"), FFmpeg: provider.DefaultTool(cfg.FFmpeg, "ffmpeg")}, StageParent: c.StateDir, AllowedDirectHosts: cfg.AudioHosts, Loudness: c.LoudnessTarget()}}, nil
+	return &Adapter{config: cfg, stateDir: c.StateDir, mapping: m, sources: sources, themes: animethemes.NewClient(nil), downloader: &provider.Downloader{Tools: provider.ToolPaths{FFprobe: provider.DefaultTool(c.FFprobe, "ffprobe"), FFmpeg: provider.DefaultTool(cfg.FFmpeg, "ffmpeg")}, StageParent: c.StateDir, AllowedDirectHosts: cfg.AudioHosts, Loudness: c.LoudnessTarget()}}, nil
 }
 func readCached(path string) ([]byte, error) {
-	f, e := os.Open(path)
+	info, e := os.Stat(path)
 	if e != nil {
 		return nil, e
 	}
-	defer f.Close()
-	data, e := io.ReadAll(io.LimitReader(f, mapping.MaxSnapshotBytes+1))
-	if e != nil {
-		return nil, e
-	}
-	if len(data) > mapping.MaxSnapshotBytes {
+	if info.Size() > mapping.MaxSnapshotBytes {
 		return nil, errors.New("cached mapping exceeds size limit")
 	}
-	return data, nil
+	return os.ReadFile(path)
+}
+func fileHash(data []byte) string { return fmt.Sprintf("%x", sha256.Sum256(data)) }
+
+// readMeta reads the state of the saved copy. The copy itself is read and
+// parsed when a run first needs mappings, not at every start.
+func (s *source) readMeta(dir string) {
+	if raw, e := readCached(filepath.Join(dir, s.metaFile)); e != nil || json.Unmarshal(raw, &s.meta) != nil {
+		s.meta = mapping.Meta{}
+	}
+	if _, e := os.Stat(filepath.Join(dir, s.file)); e != nil {
+		s.meta = mapping.Meta{Error: s.meta.Error, ErrorAt: s.meta.ErrorAt}
+	}
 }
 
-// loadAnimap installs the saved animap copy. An unreadable copy is dropped,
-// not fatal: the next refresh downloads the latest release again, and
-// AniBridge and Anime-Lists answer until then.
-func loadAnimap(m *mapping.Store, dir string) mapping.AnimapMeta {
-	var meta mapping.AnimapMeta
-	if raw, e := readCached(filepath.Join(dir, animapMetaFile)); e == nil {
-		if json.Unmarshal(raw, &meta) != nil {
-			meta = mapping.AnimapMeta{}
-		}
+// open returns the saved copy the first time it is called, and nil after that
+// or when there is none.
+func (s *source) open(dir string) []byte {
+	if s.opened {
+		return nil
 	}
-	data, e := readCached(filepath.Join(dir, animapFile))
+	s.opened = true
+	data, e := readCached(filepath.Join(dir, s.file))
 	if os.IsNotExist(e) {
-		return mapping.AnimapMeta{Error: meta.Error, ErrorAt: meta.ErrorAt}
+		s.meta = mapping.Meta{Error: s.meta.Error, ErrorAt: s.meta.ErrorAt}
+		return nil
 	}
-	if e == nil {
-		var parsed *mapping.Animap
-		if parsed, e = m.LoadAnimap(data, meta.Tag); e == nil {
-			if meta.SHA256 != parsed.Source.SHA256 {
-				// The state does not describe this copy; check again.
-				meta = mapping.AnimapMeta{SHA256: parsed.Source.SHA256, GeneratedAt: parsed.GeneratedAt}
-			}
-			return meta
+	if e != nil {
+		s.drop(e)
+		return nil
+	}
+	if sum := fileHash(data); sum != s.meta.SHA256 {
+		// The state does not describe this copy; check again.
+		s.meta = mapping.Meta{SHA256: sum}
+	}
+	return data
+}
+
+// install parses the saved copy unless a copy is already in use, and reports
+// whether one is. It reads the copy again when saved is nil, and uses only the
+// bytes the state describes.
+func (s *source) install(dir string, saved []byte) bool {
+	if s.loaded || s.meta.SHA256 == "" {
+		return s.loaded
+	}
+	var e error
+	if saved == nil {
+		if saved, e = readCached(filepath.Join(dir, s.file)); e == nil && fileHash(saved) != s.meta.SHA256 {
+			e = errors.New("the file changed")
 		}
 	}
-	m.DropAnimap()
-	return mapping.AnimapMeta{Error: "saved animap copy unreadable: " + e.Error(), ErrorAt: time.Now().UTC()}
+	var built time.Time
+	if e == nil {
+		built, e = s.parse(saved, s.meta.Tag)
+	}
+	if e != nil {
+		s.drop(e)
+		return false
+	}
+	s.meta.GeneratedAt, s.loaded = built, true
+	return true
+}
+
+// drop forgets an unreadable saved copy. That is not fatal: the next check
+// downloads it again, and the other sources answer until then.
+func (s *source) drop(e error) {
+	s.meta = mapping.Meta{Error: "saved " + s.name + " copy unreadable: " + e.Error(), ErrorAt: time.Now().UTC()}
 }
 func enabled(v *bool) bool { return v == nil || *v }
 func (a *Adapter) refresh(ctx context.Context) error {
@@ -170,31 +220,26 @@ func (a *Adapter) refresh(ctx context.Context) error {
 	if interval == 0 {
 		interval = 24 * time.Hour
 	}
-	if !a.lastRefresh.IsZero() && time.Since(a.lastRefresh) < interval {
+	// A time read from disk is in the future once the clock was set back.
+	if since := time.Since(a.lastRefresh); !a.lastRefresh.IsZero() && since >= 0 && since < interval {
 		return nil
 	}
 	// Each source updates separately. A failed fetch never replaces its last
 	// valid in-memory snapshot or its cached source bytes.
 	var failures, cacheFailures []error
-	if e := a.refreshAnimap(ctx, interval); e != nil {
-		failures = append(failures, fmt.Errorf("animap: %w", e))
-	}
-	if e := saveAnimapMeta(a.stateDir, a.animap); e != nil {
-		cacheFailures = append(cacheFailures, fmt.Errorf("%s: %w", animapMetaFile, e))
-	}
-	for _, v := range []struct {
-		name, url string
-		update    func(context.Context, string) (mapping.Source, []byte, error)
-	}{{"anibridge-v3.json", a.config.AniBridgeURL, a.mapping.UpdateAniBridge}, {"anime-lists.xml", a.config.AnimeListsURL, a.mapping.UpdateAnimeLists}} {
-		_, data, e := v.update(ctx, v.url)
-		if e != nil {
+	next := time.Now()
+	for _, v := range a.sources {
+		before := v.meta
+		if e := a.refreshSource(ctx, v, interval); e != nil {
 			failures = append(failures, fmt.Errorf("%s: %w", v.name, e))
-			a.failed[v.name] = e.Error()
-			continue
+		} else if v.meta.CheckedAt.Before(next) {
+			// Checked before a restart, so it is due sooner than the others.
+			next = v.meta.CheckedAt
 		}
-		delete(a.failed, v.name)
-		if e = saveSnapshot(a.stateDir, v.name, data); e != nil {
-			cacheFailures = append(cacheFailures, fmt.Errorf("%s cache: %w", v.name, e))
+		v.unsavedMeta = v.unsavedMeta || v.meta != before
+		v.saveError = v.save(a.stateDir)
+		if v.saveError != nil && (v.name != mapping.AnimapName || v.unsaved == nil) {
+			cacheFailures = append(cacheFailures, v.saveError)
 		}
 	}
 	if len(cacheFailures) > 0 {
@@ -203,43 +248,65 @@ func (a *Adapter) refresh(ctx context.Context) error {
 	if !a.mapping.HasSnapshots() {
 		return errors.Join(failures...)
 	}
-	a.lastRefresh = time.Now()
+	a.lastRefresh = next
 	return nil
 }
 
-// refreshAnimap checks animap at most once per interval, across restarts:
-// the check time is saved with the copy. A failure keeps the held copy.
-func (a *Adapter) refreshAnimap(ctx context.Context, interval time.Duration) error {
-	url := a.config.AnimapURL
-	if url == "" {
-		url = mapping.DefaultAnimapURL
-	}
-	held := a.animap
+// refreshSource puts the current copy of a source in use. It checks for a new
+// one at most once per interval, across restarts: the check time is saved with
+// the copy. A failure keeps the held copy.
+func (a *Adapter) refreshSource(ctx context.Context, s *source, interval time.Duration) error {
+	saved := s.open(a.stateDir)
 	now := time.Now()
-	if a.mapping.Animap() != nil && held.URL == url && !held.CheckedAt.After(now) && now.Sub(held.CheckedAt) < interval {
+	if s.meta.URL == s.url && !s.meta.CheckedAt.After(now) && now.Sub(s.meta.CheckedAt) < interval && s.install(a.stateDir, saved) {
 		return nil
 	}
-	// On failure, meta is the held state.
-	meta, data, e := a.mapping.UpdateAnimap(ctx, url, held)
-	if e == nil && data != nil {
-		if e = saveSnapshot(a.stateDir, animapFile, data); e != nil {
-			// The new copy is in use but not saved; check again next time.
-			meta.CheckedAt = time.Time{}
-			e = fmt.Errorf("cache: %w", e)
+	// The saved copy is parsed only once it is known to stay in use, and not
+	// held in memory during the download.
+	saved = nil
+	meta, data, e := s.update(ctx, s.url, s.meta)
+	if e == nil && data == nil {
+		if s.install(a.stateDir, nil) {
+			meta.GeneratedAt = s.meta.GeneratedAt
+		} else {
+			// The saved copy is the current one but unreadable, and is now
+			// dropped, so this downloads it.
+			meta, data, e = s.update(ctx, s.url, s.meta)
 		}
 	}
 	if e != nil {
-		meta.Error, meta.ErrorAt = e.Error(), now.UTC()
-	}
-	a.animap = meta
-	return e
-}
-func saveAnimapMeta(dir string, meta mapping.AnimapMeta) error {
-	data, e := json.MarshalIndent(meta, "", "  ")
-	if e != nil {
+		s.install(a.stateDir, nil)
+		s.meta.Error, s.meta.ErrorAt = e.Error(), now.UTC()
 		return e
 	}
-	return saveSnapshot(dir, animapMetaFile, append(data, '\n'))
+	if data != nil {
+		s.unsaved = data
+	}
+	s.meta, s.loaded = meta, true
+	return nil
+}
+
+// save writes what is not on disk yet. After a failure the copy stays in use
+// and the next refresh writes it again, without another download. The state
+// goes last, so it never describes a copy that was not saved.
+func (s *source) save(dir string) error {
+	if s.unsaved != nil {
+		if e := saveSnapshot(dir, s.file, s.unsaved); e != nil {
+			return fmt.Errorf("%s cache: %w", s.file, e)
+		}
+		s.unsaved = nil
+	}
+	if s.unsavedMeta {
+		data, e := json.MarshalIndent(s.meta, "", "  ")
+		if e == nil {
+			e = saveSnapshot(dir, s.metaFile, append(data, '\n'))
+		}
+		if e != nil {
+			return fmt.Errorf("%s: %w", s.metaFile, e)
+		}
+		s.unsavedMeta = false
+	}
+	return nil
 }
 
 // Status describes the anime mapping data for the Theme Songs page.
@@ -248,20 +315,29 @@ func (a *Adapter) Status() []string {
 	defer a.mu.Unlock()
 	now := time.Now()
 	var out []string
-	x := a.mapping.Animap()
+	x := a.sources[0].meta
+	if e := a.sources[0].saveError; e != nil && x.Error == "" {
+		x.Error, x.ErrorAt = e.Error(), now
+	}
 	switch {
-	case x != nil:
-		line := fmt.Sprintf("Anime mappings: animap %s, built %s (%s), checked %s; AniBridge and Anime-Lists are fallbacks.", x.Source.Version, x.GeneratedAt.Format(time.DateOnly), age(now, x.GeneratedAt), age(now, a.animap.CheckedAt))
-		if a.animap.Error != "" {
-			line = fmt.Sprintf("Anime mappings: animap update failed %s (%s); still using animap %s, built %s (%s). AniBridge and Anime-Lists are fallbacks.", age(now, a.animap.ErrorAt), a.animap.Error, x.Source.Version, x.GeneratedAt.Format(time.DateOnly), age(now, x.GeneratedAt))
+	case x.SHA256 != "" && !x.GeneratedAt.IsZero():
+		built := x.GeneratedAt.Format(time.DateOnly)
+		version := cmp.Or(x.Tag, "built "+built)
+		line := fmt.Sprintf("Anime mappings: animap %s, built %s (%s), checked %s; AniBridge and Anime-Lists are fallbacks.", version, built, age(now, x.GeneratedAt), age(now, x.CheckedAt))
+		if x.Error != "" {
+			line = fmt.Sprintf("Anime mappings: animap update failed %s (%s); still using animap %s, built %s (%s). AniBridge and Anime-Lists are fallbacks.", age(now, x.ErrorAt), x.Error, version, built, age(now, x.GeneratedAt))
 		}
 		out = append(out, line)
-	case a.animap.Error != "":
-		out = append(out, fmt.Sprintf("Anime mappings: animap unavailable (%s, %s); AniBridge and Anime-Lists answer alone.", a.animap.Error, age(now, a.animap.ErrorAt)))
+	case x.Error != "":
+		out = append(out, fmt.Sprintf("Anime mappings: animap unavailable (%s, %s); AniBridge and Anime-Lists answer alone.", x.Error, age(now, x.ErrorAt)))
 	}
-	for _, name := range []string{"anibridge-v3.json", "anime-lists.xml"} {
-		if e := a.failed[name]; e != "" {
-			out = append(out, fmt.Sprintf("Anime mappings: %s update failed (%s); the last good copy stays in use.", strings.TrimSuffix(strings.TrimSuffix(name, ".json"), ".xml"), e))
+	for _, v := range a.sources[1:] {
+		switch {
+		case v.meta.Error == "":
+		case v.meta.SHA256 == "":
+			out = append(out, fmt.Sprintf("Anime mappings: %s unavailable (%s).", v.name, v.meta.Error))
+		default:
+			out = append(out, fmt.Sprintf("Anime mappings: %s update failed (%s); the last good copy stays in use.", v.name, v.meta.Error))
 		}
 	}
 	return out

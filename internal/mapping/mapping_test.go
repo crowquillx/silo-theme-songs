@@ -197,7 +197,7 @@ func TestStoreKeepsLastValidSnapshot(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(`broken`)) }))
 	defer server.Close()
 	s.HTTP = server.Client()
-	if _, _, e := s.UpdateAniBridge(context.Background(), server.URL); e == nil {
+	if _, _, e := s.UpdateAniBridge(context.Background(), server.URL, Meta{}); e == nil {
 		t.Fatal("accepted bad refresh")
 	}
 	got := s.Resolver().Resolve(Query{Provider: "tvdb_show", ID: "12", Season: 1})

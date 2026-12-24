@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/crowquillx/silo-theme-songs/internal/mapping"
 	"github.com/crowquillx/silo-theme-songs/pkg/pluginapp"
@@ -29,7 +28,7 @@ func TestAdapterCachedMappingAndSeasonSelection(t *testing.T) {
 		t.Fatal(e)
 	}
 	a := p.(*Adapter)
-	a.lastRefresh = time.Now()
+	useSaved(a)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Variables struct {
@@ -87,7 +86,9 @@ func TestCrossProviderScopeDisagreementIsAmbiguous(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := p.(*Adapter).resolve(pluginapp.Target{Item: siloapi.Item{ID: "show", Type: "series", TVDB: "10", TMDB: "30"}, Season: &siloapi.Season{Number: 1}})
+	a := p.(*Adapter)
+	useSaved(a)
+	got, err := a.resolve(pluginapp.Target{Item: siloapi.Item{ID: "show", Type: "series", TVDB: "10", TMDB: "30"}, Season: &siloapi.Season{Number: 1}})
 	if err != nil || got.Status != "ambiguous" {
 		t.Fatalf("regular/special disagreement accepted: %+v %v", got, err)
 	}
@@ -105,7 +106,7 @@ func TestClaimsMappedSeriesAndFallback(t *testing.T) {
 		t.Fatal(e)
 	}
 	a := p.(*Adapter)
-	a.lastRefresh = time.Now()
+	useSaved(a)
 	targets := func(id, tvdb string) []pluginapp.Target {
 		item := siloapi.Item{ID: id, TVDB: tvdb, Type: "series"}
 		return []pluginapp.Target{{Item: item}, {Item: item, Season: &siloapi.Season{Number: 1}}, {Item: item, Season: &siloapi.Season{Number: 2}}}

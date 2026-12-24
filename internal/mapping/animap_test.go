@@ -165,7 +165,7 @@ func TestUpdateAnimapChecksTagFirstAndVerifies(t *testing.T) {
 	defer srv.Close()
 	s := NewStore(&http.Client{Transport: githubTransport{srv}})
 	ctx := context.Background()
-	meta, got, err := s.UpdateAnimap(ctx, "", AnimapMeta{})
+	meta, got, err := s.UpdateAnimap(ctx, "", Meta{})
 	if err != nil || got == nil || meta.Tag != tag || meta.URL != DefaultAnimapURL || meta.SHA256 != hex.EncodeToString(sum[:]) || meta.CheckedAt.IsZero() {
 		t.Fatalf("first update: %+v %v", meta, err)
 	}
@@ -204,7 +204,7 @@ func TestUpdateAnimapOtherURLUsesETag(t *testing.T) {
 	}))
 	defer srv.Close()
 	s := NewStore(srv.Client())
-	meta, got, err := s.UpdateAnimap(context.Background(), srv.URL+"/animap.json", AnimapMeta{})
+	meta, got, err := s.UpdateAnimap(context.Background(), srv.URL+"/animap.json", Meta{})
 	if err != nil || got == nil || meta.ETag != `"e1"` || s.Animap().Source.Version != "built 2026-12-01" {
 		t.Fatalf("first: %+v %v", meta, err)
 	}

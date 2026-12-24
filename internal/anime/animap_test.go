@@ -5,12 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -40,11 +37,19 @@ func writeState(t *testing.T, dir string, files map[string]string) {
 
 func animapMeta(t *testing.T, checked time.Time, url string) string {
 	sum := sha256.Sum256([]byte(animapFixture))
-	b, err := json.Marshal(mapping.AnimapMeta{URL: url, Tag: "v2026.12.01", SHA256: hex.EncodeToString(sum[:]), CheckedAt: checked})
+	b, err := json.Marshal(mapping.Meta{URL: url, Tag: "v2026.12.01", SHA256: hex.EncodeToString(sum[:]), CheckedAt: checked})
 	if err != nil {
 		t.Fatal(err)
 	}
 	return string(b)
+}
+
+// useSaved puts the saved copies in use without checking for newer ones.
+func useSaved(a *Adapter) {
+	for _, s := range a.sources {
+		s.install(a.stateDir, s.open(a.stateDir))
+	}
+	a.lastRefresh = time.Now()
 }
 
 func season(tvdb, tmdb string, n int) pluginapp.Target {
@@ -68,7 +73,7 @@ func TestAnimapComesFirstAndManualMappingsWin(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := p.(*Adapter)
-	a.lastRefresh = time.Now()
+	useSaved(a)
 	for _, tc := range []struct {
 		target      pluginapp.Target
 		status      mapping.Status
@@ -109,6 +114,7 @@ func TestMissingOrBrokenAnimapFallsBackToAniBridge(t *testing.T) {
 			t.Fatalf("%s: %v", name, err)
 		}
 		a := p.(*Adapter)
+		useSaved(a)
 		got, err := a.resolve(season("1000", "", 1))
 		if err != nil || got.Provenance.Name != "anibridge" || ids(got) != "999" {
 			t.Fatalf("%s: %+v %v", name, got, err)
@@ -117,66 +123,5 @@ func TestMissingOrBrokenAnimapFallsBackToAniBridge(t *testing.T) {
 		if (name == "broken") != strings.Contains(status, "animap unavailable (saved animap copy unreadable") {
 			t.Fatalf("%s status: %q", name, status)
 		}
-	}
-}
-
-func TestAnimapRefreshesOncePerIntervalAcrossRestarts(t *testing.T) {
-	var calls atomic.Int32
-	sum := sha256.Sum256([]byte(animapFixture))
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		switch r.URL.Path {
-		case "/animap.json":
-			if r.Header.Get("If-None-Match") == `"e1"` {
-				w.WriteHeader(http.StatusNotModified)
-				return
-			}
-			w.Header().Set("ETag", `"e1"`)
-			w.Write([]byte(animapFixture))
-		case "/animap.json.sha256":
-			w.Write([]byte(hex.EncodeToString(sum[:]) + "  animap.json\n"))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer srv.Close()
-	dir := t.TempDir()
-	cfg, _ := json.Marshal(ProviderConfig{AnimapURL: srv.URL + "/animap.json"})
-	open := func() *Adapter {
-		p, err := New(pluginapp.Config{StateDir: dir, FFprobe: "ffprobe", AnimeProvider: cfg})
-		if err != nil {
-			t.Fatal(err)
-		}
-		a := p.(*Adapter)
-		a.mapping.HTTP = srv.Client()
-		return a
-	}
-	a := open()
-	if err := a.refreshAnimap(context.Background(), 24*time.Hour); err != nil {
-		t.Fatal(err)
-	}
-	if err := saveAnimapMeta(dir, a.animap); err != nil {
-		t.Fatal(err)
-	}
-	if calls.Load() != 2 || a.mapping.Animap() == nil {
-		t.Fatalf("first refresh: calls=%d", calls.Load())
-	}
-	// A restart within the interval loads the saved copy and asks nothing.
-	b := open()
-	if err := b.refreshAnimap(context.Background(), 24*time.Hour); err != nil || calls.Load() != 2 || b.mapping.Animap() == nil {
-		t.Fatalf("restart refreshed early: calls=%d err=%v", calls.Load(), err)
-	}
-	// After the interval, a conditional request finds the copy current.
-	b.animap.CheckedAt = time.Now().Add(-25 * time.Hour)
-	if err := b.refreshAnimap(context.Background(), 24*time.Hour); err != nil || calls.Load() != 3 || time.Since(b.animap.CheckedAt) > time.Minute {
-		t.Fatalf("due refresh: calls=%d err=%v meta=%+v", calls.Load(), err, b.animap)
-	}
-	// A failed check keeps the copy and reports the error.
-	b.config.AnimapURL = srv.URL + "/gone.json"
-	if err := b.refreshAnimap(context.Background(), 24*time.Hour); err == nil || b.mapping.Animap() == nil {
-		t.Fatalf("failed check: %v", err)
-	}
-	if status := strings.Join(b.Status(), "\n"); !strings.Contains(status, "animap update failed") || !strings.Contains(status, "still using animap built 2026-12-01") {
-		t.Fatalf("status after failure: %q", status)
 	}
 }

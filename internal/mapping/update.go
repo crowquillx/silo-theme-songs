@@ -1,6 +1,7 @@
 package mapping
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -71,12 +72,6 @@ func (s *Store) LoadAnimap(data []byte, version string) (*Animap, error) {
 	return parsed, nil
 }
 
-// DropAnimap removes the installed animap index, such as an unreadable copy.
-func (s *Store) DropAnimap() {
-	s.mu.Lock()
-	s.animap = nil
-	s.mu.Unlock()
-}
 func (s *Store) LoadAniBridge(data []byte) (Source, error) {
 	parsed, e := ParseAniBridge(data)
 	if e != nil {
@@ -96,10 +91,6 @@ func (s *Store) LoadAnimeLists(data []byte) (Source, error) {
 	s.fallback = parsed
 	s.mu.Unlock()
 	return parsed.Source, nil
-}
-func (s *Store) fetch(ctx context.Context, rawURL string) ([]byte, error) {
-	got, e := s.get(ctx, rawURL, getOptions{})
-	return got.data, e
 }
 
 type getOptions struct {
@@ -190,38 +181,48 @@ func (s *Store) get(ctx context.Context, rawURL string, o getOptions) (getResult
 	}
 	return getResult{}, errors.New("mapping retries exhausted")
 }
-func (s *Store) UpdateAniBridge(ctx context.Context, rawURL string) (Source, []byte, error) {
-	if rawURL == "" {
-		rawURL = DefaultAniBridgeURL
-	}
-	data, e := s.fetch(ctx, rawURL)
-	if e != nil {
-		return Source{}, nil, e
-	}
-	source, e := s.LoadAniBridge(data)
-	if e != nil {
-		return Source{}, nil, e
-	}
-	return source, data, nil
-}
-func (s *Store) UpdateAnimeLists(ctx context.Context, rawURL string) (Source, []byte, error) {
-	if rawURL == "" {
-		rawURL = DefaultAnimeListsURL
-	}
-	data, e := s.fetch(ctx, rawURL)
-	if e != nil {
-		return Source{}, nil, e
-	}
-	source, e := s.LoadAnimeLists(data)
-	if e != nil {
-		return Source{}, nil, e
-	}
-	return source, data, nil
+
+// UpdateAniBridge installs the current AniBridge file. data is nil when the
+// held copy is current; a failure leaves the held copy installed.
+func (s *Store) UpdateAniBridge(ctx context.Context, rawURL string, held Meta) (Meta, []byte, error) {
+	return s.updateSnapshot(ctx, cmp.Or(rawURL, DefaultAniBridgeURL), held, s.LoadAniBridge)
 }
 
-// AnimapMeta describes the held animap copy. The caller persists it beside
-// the file so that a restart neither downloads nor checks again early.
-type AnimapMeta struct {
+// UpdateAnimeLists does the same for Anime-Lists.
+func (s *Store) UpdateAnimeLists(ctx context.Context, rawURL string, held Meta) (Meta, []byte, error) {
+	return s.updateSnapshot(ctx, cmp.Or(rawURL, DefaultAnimeListsURL), held, s.LoadAnimeLists)
+}
+
+// updateSnapshot sends the held copy's ETag, so an unchanged file is not
+// downloaded again, and does not parse the bytes it already holds.
+func (s *Store) updateSnapshot(ctx context.Context, rawURL string, held Meta, load func([]byte) (Source, error)) (Meta, []byte, error) {
+	header := http.Header{}
+	if held.SHA256 != "" && held.URL == rawURL && held.ETag != "" {
+		header.Set("If-None-Match", held.ETag)
+	}
+	got, e := s.get(ctx, rawURL, getOptions{header: header})
+	if e != nil {
+		return held, nil, e
+	}
+	now := time.Now().UTC()
+	if got.status == http.StatusNotModified {
+		held.CheckedAt, held.Error, held.ErrorAt = now, "", time.Time{}
+		return held, nil, nil
+	}
+	meta := Meta{URL: rawURL, ETag: got.header.Get("ETag"), SHA256: hash(got.data), FetchedAt: now, CheckedAt: now}
+	if meta.SHA256 == held.SHA256 {
+		return meta, nil, nil
+	}
+	if _, e = load(got.data); e != nil {
+		return held, nil, e
+	}
+	return meta, got.data, nil
+}
+
+// Meta describes the held copy of one source; SHA256 is empty when there is
+// none. The caller persists it beside the file so that a restart neither
+// downloads nor checks again early. Tag and GeneratedAt are animap's.
+type Meta struct {
 	URL         string    `json:"url"`
 	Tag         string    `json:"tag,omitempty"`
 	ETag        string    `json:"etag,omitempty"`
@@ -287,12 +288,11 @@ func (s *Store) latestTag(ctx context.Context, repo string) (string, string, err
 // ETag. A download must match its ".sha256" sidecar and parse before it
 // replaces the held copy. data is nil when the held copy is current; a failure
 // leaves the held copy installed.
-func (s *Store) UpdateAnimap(ctx context.Context, rawURL string, held AnimapMeta) (AnimapMeta, []byte, error) {
+func (s *Store) UpdateAnimap(ctx context.Context, rawURL string, held Meta) (Meta, []byte, error) {
 	if rawURL == "" {
 		rawURL = DefaultAnimapURL
 	}
-	current := s.Animap()
-	have := current != nil && held.URL == rawURL && held.SHA256 == current.Source.SHA256
+	have := held.SHA256 != "" && held.URL == rawURL
 	now := time.Now().UTC()
 	fileURL, tag := rawURL, ""
 	if repo, name, ok := latestAsset(rawURL); ok {
@@ -333,5 +333,5 @@ func (s *Store) UpdateAnimap(ctx context.Context, rawURL string, held AnimapMeta
 	if e != nil {
 		return held, nil, e
 	}
-	return AnimapMeta{URL: rawURL, Tag: tag, ETag: got.header.Get("ETag"), SHA256: parsed.Source.SHA256, GeneratedAt: parsed.GeneratedAt, FetchedAt: now, CheckedAt: now}, got.data, nil
+	return Meta{URL: rawURL, Tag: tag, ETag: got.header.Get("ETag"), SHA256: parsed.Source.SHA256, GeneratedAt: parsed.GeneratedAt, FetchedAt: now, CheckedAt: now}, got.data, nil
 }
