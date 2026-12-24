@@ -15,12 +15,18 @@ import (
 
 var ErrDeferred = errors.New("HTTP rate limit extends beyond the request deadline")
 
-const (
+const UserAgent = "silo-theme-plugins (+https://github.com/crowquillx/silo-theme-songs)"
+
+// The delays are variables only so that a test package whose servers are all
+// local can shorten them in TestMain. Nothing else may change them.
+var (
 	ExternalInterval = time.Second
 	// Silo's standard API key tier allows 20 requests per second and 1,200 per
 	// minute. Eight per second leaves room for both theme plugins on one key.
 	SiloInterval = 125 * time.Millisecond
-	UserAgent    = "silo-theme-plugins (+https://github.com/crowquillx/silo-theme-songs)"
+	// FailureDelay is the wait after a first server error; it doubles with each
+	// further one.
+	FailureDelay = time.Second
 )
 
 type originState struct {
@@ -156,7 +162,7 @@ func fallback(status, failures int) time.Duration {
 	if failures > 6 {
 		failures = 6
 	}
-	base := time.Second << (failures - 1)
+	base := FailureDelay << (failures - 1)
 	return base + time.Duration(rand.Int63n(int64(base/4)+1))
 }
 
