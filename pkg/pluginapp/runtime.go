@@ -987,18 +987,20 @@ func (s *Server) processItem(r *run, inv siloapi.Inventory, item siloapi.Item, g
 			}
 		}
 		if claimed {
+			// The seasons share one read of the series folder.
+			scan := r.cfg.Policy.Scan(inv, item)
 			for _, target := range targets {
-				s.processTarget(r, anime, inv, item, target)
+				s.processTarget(r, anime, scan, inv, item, target)
 			}
 			return
 		}
 	}
 	if item.Type == "movie" || item.Type == "series" {
-		s.processTarget(r, general, inv, item, Target{Item: item})
+		s.processTarget(r, general, r.cfg.Policy.Scan(inv, item), inv, item, Target{Item: item})
 	}
 }
 
-func (s *Server) processTarget(r *run, src *source, inv siloapi.Inventory, item siloapi.Item, target Target) {
+func (s *Server) processTarget(r *run, src *source, scan *destinations.Scan, inv siloapi.Inventory, item siloapi.Item, target Target) {
 	ctx, store, report := r.ctx, src.engine, r.report
 	sn := -1
 	if target.Season != nil {
@@ -1006,13 +1008,14 @@ func (s *Server) processTarget(r *run, src *source, inv siloapi.Inventory, item 
 	}
 	row := Row{Item: item.Title, ItemID: item.ID, Season: sn}
 	resolve := func() ([]destinations.Destination, bool) {
-		dests, err := r.cfg.Policy.Resolve(inv, item, target.Season)
+		dests, err := scan.Resolve(target.Season)
 		var link *destinations.UnknownSymlinkError
 		if errors.As(err, &link) {
 			// Shoko's VFS and similar tools add episode symlinks while a
 			// long run is under way. Read the item's files again and retry
 			// once; a symlink Silo still does not list waits for the next
 			// run. Resolve never follows an unknown symlink either way.
+			scan.Reset()
 			if fresh, season, e := rereadItem(r, inv, item, target.Season); e != nil {
 				s.log.Warn("cannot read item files again", "item", item.Title, "error", e)
 			} else {
@@ -1044,7 +1047,7 @@ func (s *Server) processTarget(r *run, src *source, inv siloapi.Inventory, item 
 		}
 	}
 	if u, ok := src.provider.(LookupUser); ok && u.UsesLookup(target) {
-		if reasons := userAudio(store, dests); reasons != nil {
+		if reasons := userAudio(store, dests, scan.ReadDir); reasons != nil {
 			// No answer could lead to a download, so do not ask.
 			for i, dest := range dests {
 				out := row
@@ -1123,7 +1126,7 @@ func (s *Server) processTarget(r *run, src *source, inv siloapi.Inventory, item 
 				}
 				replaces = "the theme source changed"
 			}
-			if reason := existingAudio(dest, records); reason != "" {
+			if reason := existingAudio(dest, records, scan.ReadDir); reason != "" {
 				out.Action = "preserved"
 				out.Reason = reason
 				report.add(out)
@@ -1176,6 +1179,15 @@ func (s *Server) processTarget(r *run, src *source, inv siloapi.Inventory, item 
 				report.add(out)
 				continue
 			}
+			// The scan can be minutes old by now, and confirming the link and
+			// downloading are wasted on a folder that has since got a theme of
+			// its own.
+			if reason := existingAudio(dest, records, os.ReadDir); reason != "" {
+				out.Action = "preserved"
+				out.Reason = reason
+				report.add(out)
+				continue
+			}
 			if c, ok := src.provider.(Confirmer); ok && !confirmed[i] {
 				current, err := c.Confirm(ctx, target, candidate)
 				if err != nil {
@@ -1195,6 +1207,8 @@ func (s *Server) processTarget(r *run, src *source, inv siloapi.Inventory, item 
 			}
 			s.setProgress("%s: downloading %s", taskName(r.mode), item.Title)
 			staged, err := src.provider.Fetch(ctx, candidate)
+			// The folders can change during a download.
+			scan.Reset()
 			if provider.IsCode(err, provider.ExtractorBroken) {
 				// Nothing was tried. Failed downloads are not saved, so the
 				// next full run tries this item again; runs for new items
@@ -1218,6 +1232,7 @@ func (s *Server) processTarget(r *run, src *source, inv siloapi.Inventory, item 
 				output := candidate
 				output.Extension = staged.Format
 				published, err = store.PublishAudio(ctx, dest, stableID, profile, filename(src.name, output, profileTag(profile)), staged.Path, func(ctx context.Context) error { return revalidate(ctx, r.api, r.cfg, dest) })
+				scan.Reset()
 			}
 			if closeErr := staged.Close(); closeErr != nil {
 				report.Errors = append(report.Errors, closeErr.Error())
@@ -1240,7 +1255,7 @@ func (s *Server) processTarget(r *run, src *source, inv siloapi.Inventory, item 
 		if redownload {
 			// After this folder's downloads, so its old themes go only
 			// once their replacements are saved.
-			s.removeMismatched(r, src, item, sn, dest, candidates, profile)
+			s.removeMismatched(r, src, scan, item, sn, dest, candidates, profile)
 		}
 	}
 }
@@ -1249,7 +1264,7 @@ func (s *Server) processTarget(r *run, src *source, inv siloapi.Inventory, item 
 // longer select, or that were saved with other audio settings. It waits until
 // every selected theme is saved there, so the folder is never left without
 // one. Protected, stale and unconfirmed themes are left alone.
-func (s *Server) removeMismatched(r *run, src *source, item siloapi.Item, season int, dest destinations.Destination, candidates []Candidate, profile string) {
+func (s *Server) removeMismatched(r *run, src *source, scan *destinations.Scan, item siloapi.Item, season int, dest destinations.Destination, candidates []Candidate, profile string) {
 	records := src.engine.RecordsAt(dest.LocalPath)
 	wanted := map[string]bool{}
 	for _, c := range candidates {
@@ -1273,7 +1288,9 @@ func (s *Server) removeMismatched(r *run, src *source, item siloapi.Item, season
 		}
 		row := Row{Item: item.Title, ItemID: item.ID, Season: season, Destination: rec.ServerPath, Source: rec.SourceID, Theme: rec.Filename, Action: "would_remove", Reason: "does not match the settings; removed once its replacement is saved"}
 		if !r.preview {
-			if err := src.engine.Remove(r.ctx, rec); err != nil {
+			err := src.engine.Remove(r.ctx, rec)
+			scan.Reset()
+			if err != nil {
 				s.log.Warn("removal refused", "item", item.Title, "season", season, "error", err)
 				row.Action, row.Reason = "refused", "cannot remove a theme that does not match the settings: "+err.Error()
 			} else {

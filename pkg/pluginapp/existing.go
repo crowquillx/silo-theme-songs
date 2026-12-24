@@ -18,8 +18,8 @@ func audioName(name string) bool {
 	}
 	return false
 }
-func existingAudio(d destinations.Destination, records []engine.Record) string {
-	entries, e := os.ReadDir(d.LocalPath)
+func existingAudio(d destinations.Destination, records []engine.Record, readDir func(string) ([]os.DirEntry, error)) string {
+	entries, e := readDir(d.LocalPath)
 	if e != nil {
 		return "cannot inspect existing audio"
 	}
@@ -28,7 +28,7 @@ func existingAudio(d destinations.Destination, records []engine.Record) string {
 			return "existing root theme is preserved"
 		}
 	}
-	entries, e = os.ReadDir(filepath.Join(d.LocalPath, "theme-music"))
+	entries, e = readDir(filepath.Join(d.LocalPath, "theme-music"))
 	if errors.Is(e, os.ErrNotExist) {
 		return ""
 	}
@@ -52,10 +52,10 @@ func existingAudio(d destinations.Destination, records []engine.Record) string {
 // userAudio returns why each folder keeps the audio it has, or nil unless
 // every folder holds audio and none holds a managed theme. A managed theme
 // still needs its source looked up, to report one that changed.
-func userAudio(store *engine.Engine, dests []destinations.Destination) []string {
+func userAudio(store *engine.Engine, dests []destinations.Destination, readDir func(string) ([]os.DirEntry, error)) []string {
 	var reasons []string
 	for _, d := range dests {
-		reason := existingAudio(d, nil)
+		reason := existingAudio(d, nil, readDir)
 		if reason == "" {
 			return nil
 		}

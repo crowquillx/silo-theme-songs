@@ -48,9 +48,13 @@ type gitPattern struct {
 // folderRules adds dir's own ignore files to the rules it inherits. skip
 // reports that dir is excluded with everything in it. Only regular files
 // count. An ignore file that exists but cannot be read is an error: guessing
-// what it excludes could hide an unknown video.
-func folderRules(inherited []ignoreRules, dir string) (rules []ignoreRules, skip bool, err error) {
+// what it excludes could hide an unknown video. entries is dir's listing, which
+// saves looking for files that are not there; nil looks for each.
+func folderRules(inherited []ignoreRules, dir string, entries []fs.DirEntry) (rules []ignoreRules, skip bool, err error) {
 	read := func(name string) (string, bool, error) {
+		if entries != nil && !listed(entries, name) {
+			return "", false, nil
+		}
 		p := filepath.Join(dir, name)
 		st, e := os.Lstat(p)
 		if errors.Is(e, fs.ErrNotExist) {
@@ -287,7 +291,7 @@ func ignored(rules []ignoreRules, p string, dir bool) bool {
 // that Silo excludes owner itself: it, or a folder above it, holds .nomedia
 // or an .ignore without a valid pattern, matches a pattern, or has a name
 // the scanner skips.
-func ownerRules(libraryRoot, owner string) (rules []ignoreRules, skip bool, err error) {
+func (s *Scan) ownerRules(libraryRoot, owner string) (rules []ignoreRules, skip bool, err error) {
 	if !Within(libraryRoot, owner) {
 		return nil, false, nil
 	}
@@ -298,11 +302,13 @@ func ownerRules(libraryRoot, owner string) (rules []ignoreRules, skip bool, err 
 		parts = strings.Split(rel, string(filepath.Separator))
 	}
 	for i := 0; ; i++ {
-		if rules, skip, err = folderRules(rules, dir); err != nil || skip {
-			return rules, skip, err
-		}
 		if i == len(parts) {
-			return rules, false, nil
+			return s.readRules(rules, dir)
+		}
+		// Folders above the owner can hold a whole library, so they are not
+		// listed.
+		if rules, skip, err = folderRules(rules, dir, nil); err != nil || skip {
+			return rules, skip, err
 		}
 		dir = filepath.Join(dir, parts[i])
 		if skipped(parts[i], true) || ignored(rules, dir, true) {
