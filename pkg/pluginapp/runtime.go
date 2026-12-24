@@ -1084,8 +1084,10 @@ func (s *Server) processTarget(r *run, src *source, inv siloapi.Inventory, item 
 		report.add(row)
 		return
 	}
+	confirmed := make([]bool, len(candidates))
 	for _, dest := range dests {
-		for i, candidate := range candidates {
+		for i := 0; i < len(candidates); i++ {
+			candidate := candidates[i]
 			out := row
 			out.Destination = dest.ServerPath
 			out.Source = candidate.Provenance
@@ -1165,16 +1167,25 @@ func (s *Server) processTarget(r *run, src *source, inv siloapi.Inventory, item 
 				report.add(out)
 				continue
 			}
-			s.setProgress("%s: downloading %s", taskName(r.mode), item.Title)
-			staged, err := src.provider.Fetch(ctx, candidate)
-			if f, ok := src.provider.(Refresher); ok && provider.IsCode(err, provider.UnavailableMedia) {
-				if fresh, ok := f.Refresh(ctx, target, candidate); ok {
-					// The item's other folders get the new link too.
-					candidate, candidates[i] = fresh, fresh
-					stableID = sourceID(candidate)
-					staged, err = src.provider.Fetch(ctx, candidate)
+			if c, ok := src.provider.(Confirmer); ok && !confirmed[i] {
+				current, err := c.Confirm(ctx, target, candidate)
+				if err != nil {
+					out.Action = "source_unavailable"
+					out.Reason = err.Error()
+					report.add(out)
+					continue
+				}
+				confirmed[i] = true
+				if current.ID != candidate.ID {
+					// The link was replaced since it was saved. Check the new
+					// one against this folder from the start.
+					candidates[i] = current
+					i--
+					continue
 				}
 			}
+			s.setProgress("%s: downloading %s", taskName(r.mode), item.Title)
+			staged, err := src.provider.Fetch(ctx, candidate)
 			if provider.IsCode(err, provider.ExtractorBroken) {
 				// Nothing was tried. Failed downloads are not saved, so the
 				// next full run tries this item again; runs for new items

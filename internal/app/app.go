@@ -71,10 +71,10 @@ func New(c pluginapp.Config) (pluginapp.Provider, error) {
 func (a *App) BeginRun(full bool)         { a.resolver.DB.BeginRun(full) }
 func (a *App) EndRun(complete bool) error { return a.resolver.DB.EndRun(complete) }
 
-// Status reports a run that stopped asking ThemerrDB.
+// Status reports a run in which ThemerrDB did not answer.
 func (a *App) Status() []string {
-	if a.resolver.DB.Down() {
-		return []string{"ThemerrDB did not answer, so this run stopped asking it and used the theme links saved by earlier runs. The next run asks again."}
+	if a.resolver.DB.Missed() {
+		return []string{"ThemerrDB did not answer every lookup of this run. Themes it found before were checked against their saved links. Items it could not look up are tried again by the next daily run, or when you choose Download now."}
 	}
 	return nil
 }
@@ -92,26 +92,20 @@ func (a *App) UsesLookup(t pluginapp.Target) bool {
 	return slices.Contains(a.opts.Types, t.Item.Type) && a.opts.URLs[t.Item.ID] == "" && a.opts.Template == "" && provider.ValidTMDB(t.Item.TMDB)
 }
 
-// Refresh looks a theme up again after its saved link turned out dead. It
-// returns false when ThemerrDB has no other link.
-func (a *App) Refresh(ctx context.Context, t pluginapp.Target, dead pluginapp.Candidate) (pluginapp.Candidate, bool) {
-	if !a.UsesLookup(t) || !a.resolver.DB.Expire(kindOf(t), t.Item.TMDB) {
-		return dead, false
+// Confirm returns the theme to download for a selected one, whose saved link
+// may be days old.
+func (a *App) Confirm(ctx context.Context, t pluginapp.Target, c pluginapp.Candidate) (pluginapp.Candidate, error) {
+	if !a.UsesLookup(t) {
+		return c, nil
 	}
-	// Only the lookup: an ID that lost its theme is searched for by the next
-	// run, not in the middle of a download.
-	fresh, e := a.lookup(ctx, t)
-	if e != nil || fresh.ID == dead.ID {
-		return dead, false
-	}
-	return fresh, true
+	return a.lookup(ctx, t, true)
 }
 
 func (a *App) Select(ctx context.Context, t pluginapp.Target) ([]pluginapp.Candidate, error) {
 	if !slices.Contains(a.opts.Types, t.Item.Type) {
 		return nil, nil
 	}
-	c, e := a.lookup(ctx, t)
+	c, e := a.lookup(ctx, t, false)
 	if e != nil {
 		if a.opts.AssistedSearch && (provider.IsCode(e, provider.Absent) || provider.IsCode(e, provider.MissingID)) && a.opts.URLs[t.Item.ID] == "" && a.opts.Template == "" {
 			candidates, searchErr := a.downloader.Search(ctx, provider.SearchOptions{Title: t.Item.Title, Year: t.Item.Year, Soundtrack: a.opts.SearchSoundtrack, AllowCovers: a.opts.AllowCovers, AllowInstrumental: a.opts.AllowInstrumental})
@@ -126,8 +120,9 @@ func (a *App) Select(ctx context.Context, t pluginapp.Target) ([]pluginapp.Candi
 }
 
 // lookup finds an item's theme link by override, template or ThemerrDB.
-func (a *App) lookup(ctx context.Context, t pluginapp.Target) (pluginapp.Candidate, error) {
-	s, e := a.resolver.Resolve(ctx, provider.Request{Kind: kindOf(t), IDs: provider.IDs{TMDB: t.Item.TMDB, TVDB: t.Item.TVDB, IMDB: t.Item.IMDB}, OverrideURL: a.opts.URLs[t.Item.ID], Template: a.opts.Template})
+// confirm asks for a link current enough to download.
+func (a *App) lookup(ctx context.Context, t pluginapp.Target, confirm bool) (pluginapp.Candidate, error) {
+	s, e := a.resolver.Resolve(ctx, provider.Request{Kind: kindOf(t), IDs: provider.IDs{TMDB: t.Item.TMDB, TVDB: t.Item.TVDB, IMDB: t.Item.IMDB}, OverrideURL: a.opts.URLs[t.Item.ID], Template: a.opts.Template, Confirm: confirm})
 	if e != nil {
 		return pluginapp.Candidate{}, e
 	}

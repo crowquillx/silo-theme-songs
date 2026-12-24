@@ -89,28 +89,33 @@ func TestUserAudioBesideManagedThemeStillReportsChangedSource(t *testing.T) {
 	}
 }
 
-func TestDeadLinkIsLookedUpAgain(t *testing.T) {
+// A theme is recorded under the link that was current when it was downloaded,
+// so later runs do not report a changed source.
+func TestLinkIsConfirmedBeforeDownload(t *testing.T) {
 	ctx := context.Background()
 	silo := newFakeSilo(t, "movies")
 	silo.addMovie("1", "Movie")
-	p := &lookupProvider{dead: "old", fakeProvider: fakeProvider{staged: stagedAudio(t), candidates: []Candidate{{ID: "old", Title: "Movie", Extension: "ogg"}}}}
+	p := &lookupProvider{fakeProvider: fakeProvider{staged: stagedAudio(t), candidates: []Candidate{{ID: "old", Title: "Movie", Extension: "ogg"}}}}
 	s, cfg := newTestServer(t, silo, p, nil)
 	if err := s.ConfigureLocal(ctx, cfg); err != nil {
 		t.Fatal(err)
 	}
-	if r := s.Execute(ctx, "sync", nil); !hasAction(r.Rows, "download_failed") {
-		t.Fatalf("no other link: %+v", r.Rows)
+	if r := s.Execute(ctx, "preview", nil); p.confirms != 0 || !hasAction(r.Rows, "would_download") {
+		t.Fatalf("a preview confirmed a link: %+v", r.Rows)
 	}
-	p.fresh = &Candidate{ID: "new", Title: "Movie", Extension: "ogg"}
-	if r := s.Execute(ctx, "sync", nil); r.Downloaded != 1 {
-		t.Fatalf("new link: %+v", r.Rows)
+	p.confirmErr = &provider.Error{Code: provider.Transient, Op: "themerrdb"}
+	if r := s.Execute(ctx, "sync", nil); r.Downloaded != 0 || p.calls.Load() != 0 || !hasAction(r.Rows, "source_unavailable") {
+		t.Fatalf("unconfirmed link: %+v", r.Rows)
 	}
-	// The theme is recorded under the link it came from.
+	p.confirmErr, p.current = nil, &Candidate{ID: "new", Title: "Movie", Extension: "ogg"}
+	if r := s.Execute(ctx, "sync", nil); r.Downloaded != 1 || p.confirms != 2 {
+		t.Fatalf("replaced link: %+v", r.Rows)
+	}
 	if records := s.general.engine.Records(); len(records) != 1 || records[0].SourceID != "new" {
 		t.Fatalf("records %+v", records)
 	}
-	p.candidates = []Candidate{*p.fresh}
-	if r := s.Execute(ctx, "sync", nil); r.Downloaded != 0 || !hasAction(r.Rows, "discovered") {
+	p.candidates = []Candidate{*p.current}
+	if r := s.Execute(ctx, "sync", nil); r.Downloaded != 0 || !hasAction(r.Rows, "discovered") || p.confirms != 2 {
 		t.Fatalf("next run: %+v", r.Rows)
 	}
 }

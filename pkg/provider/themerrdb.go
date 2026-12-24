@@ -38,8 +38,8 @@ type ThemerrDB struct {
 	// RecheckEveryRun asks again for saved URLs that are hours old instead of
 	// about a week old, so a changed theme is found by the next run.
 	RecheckEveryRun bool
-	// ProbeDelay is the pause between a failed lookup and the one that decides
-	// whether ThemerrDB is down; 0 means a minute.
+	// ProbeDelay is the pause after a failed lookup; it doubles with each
+	// further one. 0 means 15 seconds.
 	ProbeDelay time.Duration
 
 	mu    sync.Mutex
@@ -53,7 +53,7 @@ func (d *ThemerrDB) Lookup(ctx context.Context, kind Kind, tmdbID string) (strin
 		return "", &Error{MissingID, "themerrdb"}
 	}
 	if d.StateDir != "" {
-		return d.lookupSaved(ctx, kind, tmdbID)
+		return d.lookupSaved(ctx, kind, tmdbID, false)
 	}
 	if entry, ok := d.cached(kind, tmdbID); ok {
 		return entry.answer()

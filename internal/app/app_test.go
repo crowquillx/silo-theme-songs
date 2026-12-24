@@ -356,9 +356,9 @@ func TestOutageStopsLookupsAndUsesSavedLinks(t *testing.T) {
 			elapse(t, cfg, 24*time.Hour)
 			d.set(func() { fail(d) })
 			got := run(t, d, cfg, true, append(ids, 1)...)
-			// Two lookups with their retries, whatever the library's size.
+			// A few lookups with their retries, whatever the library's size.
 			items, indexes := d.set(nil)
-			if indexes+items > 6 {
+			if indexes+items > 15 {
 				t.Fatalf("requests during the outage: %d items, %d indexes", items, indexes)
 			}
 			// Movie 1 is new. The day-old index still tells what has no theme.
@@ -366,6 +366,9 @@ func TestOutageStopsLookupsAndUsesSavedLinks(t *testing.T) {
 				t.Fatalf("answers: %v", got)
 			}
 			d.set(func() { d.drop, d.status = false, 0 })
+			// The pause after repeated server errors is at most 40 ms here, more
+			// than the shortened ProbeDelay lets a run wait.
+			time.Sleep(50 * time.Millisecond)
 			if got := run(t, d, cfg, true, 1); got[1] != link(1) {
 				t.Fatalf("after the outage: %v", got)
 			}
@@ -373,32 +376,54 @@ func TestOutageStopsLookupsAndUsesSavedLinks(t *testing.T) {
 	}
 }
 
-// One failure is not an outage: the next lookup waits, asks and carries on.
-func TestShortInterruptionDoesNotStopLookups(t *testing.T) {
+// Only the lookups that fail are lost: the run asks again after a pause.
+func TestShortOutageLosesOnlyFailedLookups(t *testing.T) {
 	d, cfg := newFakeDB(t), config(t)
 	a := start(t, d, cfg)
 	a.BeginRun(true)
-	d.set(func() { d.drop = true })
-	if _, err := a.Select(context.Background(), movie(1)); !provider.IsCode(err, provider.Transient) {
-		t.Fatalf("dropped: %v", err)
-	}
-	d.set(func() { d.drop = false })
-	for id := 2; id <= 4; id++ {
-		if _, err := a.Select(context.Background(), movie(id)); err != nil {
-			t.Fatal(err)
+	for id := 1; id <= 100; id++ {
+		down := id == 10 || id == 11 || id == 60
+		d.set(func() { d.drop = down })
+		if _, err := a.Select(context.Background(), movie(id)); (err != nil) != down {
+			t.Fatalf("movie %d: %v", id, err)
 		}
 	}
-	if len(a.Status()) != 0 {
-		t.Fatal("one failure stopped the lookups")
+	if len(a.Status()) != 1 {
+		t.Fatal("missed lookups not reported")
 	}
-	// A cancelled run does not wait for the probe.
+	// A cancelled run does not wait.
 	d.set(func() { d.drop = true })
+	a.BeginRun(true)
 	a.resolver.DB.ProbeDelay = time.Hour
-	a.Select(context.Background(), movie(5))
+	a.Select(context.Background(), movie(101))
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 	defer cancel()
-	if _, err := a.Select(ctx, movie(6)); err != context.DeadlineExceeded {
+	if _, err := a.Select(ctx, movie(102)); err != context.DeadlineExceeded {
 		t.Fatalf("cancelled: %v", err)
+	}
+}
+
+// After a dead service used up the time a run waits, lookups fail at once.
+// They work again when the service is back and a pause has passed.
+func TestLongOutageIsBoundedAndEnds(t *testing.T) {
+	d, cfg := newFakeDB(t), config(t)
+	a := start(t, d, cfg)
+	a.resolver.DB.ProbeDelay = 10 * time.Millisecond
+	a.BeginRun(true)
+	d.set(func() { d.drop = true })
+	began := time.Now()
+	for id := 1; id <= 500; id++ {
+		if _, err := a.Select(context.Background(), movie(id)); !provider.IsCode(err, provider.Transient) {
+			t.Fatalf("movie %d: %v", id, err)
+		}
+	}
+	// Pauses of 10, 20, 40 and 80 ms, and 300 ms of retries per lookup.
+	if items, _ := d.set(func() { d.drop = false }); items > 5*3 || time.Since(began) > 10*time.Second {
+		t.Fatalf("%d requests in %s", items, time.Since(began))
+	}
+	time.Sleep(170 * time.Millisecond)
+	if _, err := a.Select(context.Background(), movie(501)); err != nil {
+		t.Fatalf("service is back: %v", err)
 	}
 }
 
@@ -444,34 +469,71 @@ func TestOverridesAndTemplatesBypassSavedLinks(t *testing.T) {
 	d.expect(t, 0, 0)
 }
 
-func TestRefreshLooksADeadLinkUpAgain(t *testing.T) {
+// A preview or a deferred download saves links that a run downloads days
+// later. They are looked up again first.
+func TestLinkIsCurrentWhenDownloaded(t *testing.T) {
 	d, cfg := newFakeDB(t), config(t)
-	run(t, d, cfg, true, 1, 2)
-	d.set(func() { d.themes[1] = link(1001) })
-	refresh := func(id int) (string, bool) {
+	ids := span(1, 7)
+	run(t, d, cfg, true, ids...)
+	confirm := func(id int) (string, error) {
 		a := start(t, d, cfg)
 		a.BeginRun(true)
 		c, err := a.Select(context.Background(), movie(id))
 		if err != nil {
 			t.Fatal(err)
 		}
-		fresh, ok := a.Refresh(context.Background(), movie(id), c[0])
-		if err := a.EndRun(true); err != nil {
-			t.Fatal(err)
+		current, err := a.Confirm(context.Background(), movie(id), c[0])
+		if e := a.EndRun(true); e != nil {
+			t.Fatal(e)
 		}
-		return fresh.URL, ok
+		return current.URL, err
 	}
-	// The link was looked up just now, so asking again would tell nothing.
-	if _, ok := refresh(1); ok {
-		t.Fatal("refreshed a new link")
+	d.set(nil)
+	// Looked up just now, so asking again would tell nothing.
+	if url, err := confirm(1); err != nil || url != link(1) {
+		t.Fatalf("new link: %q %v", url, err)
 	}
 	d.expect(t, 0, 0)
-	elapse(t, cfg, 21*time.Hour)
-	if url, ok := refresh(1); !ok || url != link(1001) {
-		t.Fatalf("refresh: %q %v", url, ok)
+	d.set(func() {
+		for _, id := range ids[:6] {
+			d.themes[id] = link(id + 1000)
+		}
+	})
+	elapse(t, cfg, 24*time.Hour)
+	for _, id := range ids[:6] {
+		if url, err := confirm(id); err != nil || url != link(id+1000) {
+			t.Fatalf("movie %d: %q %v", id, url, err)
+		}
 	}
-	if _, ok := refresh(2); ok {
-		t.Fatal("the same link counted as another one")
+	// One lookup for each, also for the one whose weekly recheck was due.
+	d.expect(t, 6, 0)
+	elapse(t, cfg, 7*time.Hour)
+	d.set(func() { d.drop = true })
+	if url, err := confirm(7); !provider.IsCode(err, provider.Transient) {
+		t.Fatalf("an unconfirmed link would be downloaded: %q %v", url, err)
 	}
-	d.expect(t, 2, 0)
+	d.set(func() { d.drop = false; delete(d.themes, 7) })
+	elapse(t, cfg, 8*24*time.Hour)
+	a := start(t, d, cfg)
+	if _, err := a.Confirm(context.Background(), movie(7), pluginapp.Candidate{}); !provider.IsCode(err, provider.Absent) {
+		t.Fatalf("withdrawn theme: %v", err)
+	}
+}
+
+// The index a run for new items read in the afternoon must not hide a new
+// theme from the next morning's full run.
+func TestFullRunReadsAnIndexThatIsHoursOld(t *testing.T) {
+	d, cfg := newFakeDB(t), config(t)
+	run(t, d, cfg, false, span(601, 660)...)
+	d.expect(t, 40, 1)
+	d.set(func() { d.themes[601] = link(601) })
+	elapse(t, cfg, 13*time.Hour)
+	if got := run(t, d, cfg, false, 601); got[601] != "absent" {
+		t.Fatalf("run for new items: %v", got)
+	}
+	d.expect(t, 0, 0)
+	if got := run(t, d, cfg, true, span(601, 660)...); got[601] != link(601) || got[660] != "absent" {
+		t.Fatalf("full run: %v", got)
+	}
+	d.expect(t, 40, 1)
 }

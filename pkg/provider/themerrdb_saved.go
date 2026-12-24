@@ -15,6 +15,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/crowquillx/silo-theme-songs/pkg/ratelimit"
 )
 
 // Most answers do not change from one daily run to the next, so ThemerrDB is
@@ -25,8 +27,8 @@ import (
 //   - ThemerrDB publishes an index of every movie and every series it has. A
 //     run with many IDs to ask about reads it at most once a day, and IDs it
 //     does not list have no theme.
-//   - When ThemerrDB stops answering, the run stops asking and goes on with
-//     what is saved.
+//   - When ThemerrDB stops answering, the run asks again after growing pauses
+//     and in between goes on with what is saved.
 const (
 	savedFile     = "themerrdb.json"
 	maxSavedBytes = 8 << 20
@@ -49,6 +51,13 @@ const (
 	// minIndexEntries is far below what either index holds (2,567 series and
 	// 5,424 movies in December 2026). Anything shorter is not the real index.
 	minIndexEntries = 500
+
+	defaultProbeDelay = 15 * time.Second
+	// maxProbeDelay and maxProbeWait are multiples of the first pause. A run
+	// waits out pauses of 1, 2, 4 and 8, under four minutes in all. After
+	// that it only asks when a pause has passed during other work.
+	maxProbeDelay = 60 // 15 minutes
+	maxProbeWait  = 15
 )
 
 type savedURL struct {
@@ -84,11 +93,13 @@ type savedAnswers struct {
 	// The rest belongs to the current run.
 	full       bool
 	due        map[Kind]int
-	indexTried map[Kind]bool
-	// probeAt is set after a failed lookup. Until then nothing is asked; the
-	// next lookup after it decides whether ThemerrDB is down for this run.
-	probeAt time.Time
-	down    bool
+	indexTries map[Kind]int
+	// probeAt is set while ThemerrDB does not answer or asks for a pause.
+	// Nothing is asked before then.
+	probeAt  time.Time
+	failures int           // lookups that failed in a row
+	waited   time.Duration // spent waiting for probeAt in this run
+	missed   bool          // some ID got no current answer
 }
 
 // ValidTMDB reports whether an ID can be looked up.
@@ -108,8 +119,8 @@ func (d *ThemerrDB) BeginRun(full bool) {
 	s := &d.saved
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.full, s.due, s.indexTried = full, nil, nil
-	s.probeAt, s.down = time.Time{}, false
+	s.full, s.due, s.indexTries = full, nil, nil
+	s.probeAt, s.failures, s.waited, s.missed = time.Time{}, 0, 0, false
 }
 
 // EndRun saves what the run learned.
@@ -132,27 +143,23 @@ func (d *ThemerrDB) EndRun(complete bool) error {
 	return d.save()
 }
 
-// Down reports whether the current run stopped asking ThemerrDB.
-func (d *ThemerrDB) Down() bool {
+// Missed reports whether ThemerrDB failed to answer a lookup of the current
+// run.
+func (d *ThemerrDB) Missed() bool {
 	d.saved.mu.Lock()
 	defer d.saved.mu.Unlock()
-	return d.saved.down
+	return d.saved.missed
 }
 
-// Expire makes the next lookup of a saved URL ask ThemerrDB again. It returns
-// false when the URL is not saved or was checked only hours ago.
-func (d *ThemerrDB) Expire(kind Kind, tmdbID string) bool {
-	s := &d.saved
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	key := dbKey(kind, tmdbID)
-	u, ok := s.URLs[key]
-	if !ok || age(u.Checked) < runAge {
-		return false
+// Confirm returns the current URL of a theme about to be downloaded. A saved
+// one that is hours old is looked up again, and it is an error when ThemerrDB
+// does not answer: a theme downloaded from a replaced link would be reported
+// as changed on every later run.
+func (d *ThemerrDB) Confirm(ctx context.Context, kind Kind, tmdbID string) (string, error) {
+	if d.StateDir == "" {
+		return d.Lookup(ctx, kind, tmdbID)
 	}
-	u.Checked = time.Now().Add(-recheckAge).Unix()
-	s.URLs[key], s.dirty = u, true
-	return true
+	return d.lookupSaved(ctx, kind, tmdbID, true)
 }
 
 func (s *savedAnswers) index(kind Kind) *savedIndex {
@@ -178,8 +185,8 @@ func (d *ThemerrDB) recheck(u savedURL, id int64) bool {
 }
 
 // lookupSaved answers from the saved state where it can and asks ThemerrDB
-// otherwise.
-func (d *ThemerrDB) lookupSaved(ctx context.Context, kind Kind, tmdbID string) (string, error) {
+// otherwise. confirm accepts a saved URL only if it is hours old at most.
+func (d *ThemerrDB) lookupSaved(ctx context.Context, kind Kind, tmdbID string, confirm bool) (string, error) {
 	id, err := strconv.ParseInt(tmdbID, 10, 64)
 	if err != nil {
 		return "", &Error{MissingID, "themerrdb"}
@@ -190,8 +197,11 @@ func (d *ThemerrDB) lookupSaved(ctx context.Context, kind Kind, tmdbID string) (
 	d.load()
 	key := dbKey(kind, tmdbID)
 	known, ok := s.URLs[key]
-	if ok && !d.recheck(known, id) {
+	if ok && (confirm && age(known.Checked) < runAge || !confirm && !d.recheck(known, id)) {
 		return known.URL, nil
+	}
+	if err := d.observeCooldown(); err != nil {
+		return "", err
 	}
 	// The index only helps with IDs that have no saved URL. The others are
 	// asked for even when it does not list them, so an incomplete index
@@ -210,25 +220,21 @@ func (d *ThemerrDB) lookupSaved(ctx context.Context, kind Kind, tmdbID string) (
 	}
 	// unanswered is the best answer without ThemerrDB.
 	unanswered := func(err error) (string, error) {
-		if ok {
+		s.missed = true
+		if ok && !confirm {
 			return known.URL, nil
 		}
-		if idx := s.index(kind); age(idx.Fetched) < recheckAge && !idx.lists(id) {
+		if idx := s.index(kind); !ok && age(idx.Fetched) < recheckAge && !idx.lists(id) {
 			return "", &Error{Absent, "themerrdb"}
 		}
 		return "", err
 	}
-	if s.down || ok && time.Now().Before(s.probeAt) {
-		return unanswered(&Error{Transient, "themerrdb"})
+	ready, err := d.waitForProbe(ctx, !ok || confirm)
+	if err != nil {
+		return "", err
 	}
-	if !s.probeAt.IsZero() {
-		timer := time.NewTimer(time.Until(s.probeAt))
-		defer timer.Stop()
-		select {
-		case <-ctx.Done():
-			return "", ctx.Err()
-		case <-timer.C:
-		}
+	if !ready {
+		return unanswered(&Error{Transient, "themerrdb"})
 	}
 	value, err := d.ask(ctx, kind, tmdbID)
 	if ctx.Err() != nil {
@@ -238,7 +244,7 @@ func (d *ThemerrDB) lookupSaved(ctx context.Context, kind Kind, tmdbID string) (
 		d.failed()
 		return unanswered(err)
 	}
-	s.probeAt = time.Time{}
+	s.probeAt, s.failures = time.Time{}, 0
 	switch {
 	case err == nil && themeURL(value):
 		s.URLs[key], s.dirty = savedURL{URL: value, Checked: time.Now().Unix()}, true
@@ -264,21 +270,58 @@ func unreachable(err error) bool {
 	return IsCode(err, Transient) || errors.Is(err, context.DeadlineExceeded)
 }
 
-// failed notes that ThemerrDB did not answer. After the second time in a row
-// the rest of the run does not ask. The pause before the second attempt lets
-// a short interruption pass, and covers the cooldown after an HTTP 429
-// without a Retry-After header.
+func (d *ThemerrDB) probeDelay() time.Duration {
+	if d.ProbeDelay > 0 {
+		return d.ProbeDelay
+	}
+	return defaultProbeDelay
+}
+
+// failed puts off further requests after ThemerrDB did not answer one.
 func (d *ThemerrDB) failed() {
 	s := &d.saved
-	if !s.probeAt.IsZero() {
-		s.down = true
-		return
+	s.probeAt = time.Now().Add(d.probeDelay() * time.Duration(min(maxProbeDelay, 1<<min(s.failures, 10))))
+	s.failures++
+}
+
+// observeCooldown puts off requests until a pause ThemerrDB asked for is over.
+// That is not a failure, and a lookup started earlier would only time out.
+func (d *ThemerrDB) observeCooldown() error {
+	u, _, err := d.endpoint("")
+	if err != nil {
+		return err
 	}
-	delay := d.ProbeDelay
-	if delay <= 0 {
-		delay = time.Minute
+	s := &d.saved
+	if next := ratelimit.Next(u); time.Until(next) > ratelimit.ExternalInterval && next.After(s.probeAt) {
+		s.probeAt = next
 	}
-	s.probeAt = time.Now().Add(delay)
+	return nil
+}
+
+// waitForProbe reports whether ThemerrDB may be asked now. With wait set it
+// waits for that, as long as the run has not waited too much already.
+func (d *ThemerrDB) waitForProbe(ctx context.Context, wait bool) (bool, error) {
+	s := &d.saved
+	// Reading the index may have started a cooldown.
+	if err := d.observeCooldown(); err != nil {
+		return false, err
+	}
+	pause := time.Until(s.probeAt)
+	if pause <= 0 {
+		return true, nil
+	}
+	if !wait || s.waited+pause > maxProbeWait*d.probeDelay() {
+		return false, nil
+	}
+	s.waited += pause
+	timer := time.NewTimer(pause)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false, ctx.Err()
+	case <-timer.C:
+		return true, nil
+	}
 }
 
 // readIndex reports whether a current index is at hand, reading a new one
@@ -287,31 +330,38 @@ func (d *ThemerrDB) failed() {
 func (d *ThemerrDB) readIndex(ctx context.Context, kind Kind) bool {
 	s := &d.saved
 	idx := s.index(kind)
-	if age(idx.Fetched) < dayAge {
+	current := age(idx.Fetched) < dayAge
+	// A full run does not rely on the index another run read long before it,
+	// or a new theme could stay hidden from two daily runs.
+	if age(idx.Fetched) < runAge || current && !s.full {
 		return true
 	}
-	many := s.due[kind] > indexDue || s.full && idx.Due >= indexDue
-	if !many || s.down || !s.probeAt.IsZero() || s.indexTried[kind] || age(idx.Refused) < dayAge {
+	if many := s.due[kind] > indexDue || s.full && idx.Due >= indexDue; !many {
 		return false
 	}
-	if s.indexTried == nil {
-		s.indexTried = map[Kind]bool{}
+	// Two tries, so an index that never answers does not cost every lookup
+	// its timeout.
+	if !s.probeAt.IsZero() || s.indexTries[kind] >= 2 || age(idx.Refused) < dayAge {
+		return current
 	}
-	s.indexTried[kind] = true
+	if s.indexTries == nil {
+		s.indexTries = map[Kind]int{}
+	}
+	s.indexTries[kind]++
 	ids, err := d.askIndex(ctx, kind)
 	if ctx.Err() != nil {
 		return false
 	}
 	if unreachable(err) {
 		d.failed()
-		return false
+		return current
 	}
 	s.dirty = true
 	// An index that lost a fifth of its entries is more likely broken than
 	// right. A real change is accepted once the old index is a week old.
 	if err != nil || age(idx.Fetched) < recheckAge && len(ids) < len(idx.IDs)/5*4 {
 		idx.Refused = time.Now().Unix()
-		return false
+		return current
 	}
 	idx.IDs, idx.Fetched, idx.Refused = ids, time.Now().Unix(), 0
 	return true

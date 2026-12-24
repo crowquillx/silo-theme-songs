@@ -286,10 +286,12 @@ func newTestServer(t *testing.T, silo *fakeSilo, general, anime Provider) (*Serv
 type lookupProvider struct {
 	fakeProvider
 	selects int
-	fresh   *Candidate
-	dead    string // the candidate ID whose download fails
-	runs    []bool
-	ended   []bool
+	// current replaces the candidate at download time when set.
+	current    *Candidate
+	confirmErr error
+	confirms   int
+	runs       []bool
+	ended      []bool
 }
 
 func (p *lookupProvider) UsesLookup(t Target) bool { return t.Item.Title != "No lookup" }
@@ -305,16 +307,13 @@ func (p *lookupProvider) Select(ctx context.Context, t Target) ([]Candidate, err
 	return p.fakeProvider.Select(ctx, t)
 }
 
-func (p *lookupProvider) Fetch(ctx context.Context, c Candidate) (*provider.StagedAudio, error) {
-	if c.ID == p.dead {
-		return nil, &provider.Error{Code: provider.UnavailableMedia, Op: "fixture"}
+func (p *lookupProvider) Confirm(_ context.Context, _ Target, c Candidate) (Candidate, error) {
+	p.confirms++
+	if p.confirmErr != nil {
+		return c, p.confirmErr
 	}
-	return p.fakeProvider.Fetch(ctx, c)
-}
-
-func (p *lookupProvider) Refresh(_ context.Context, _ Target, c Candidate) (Candidate, bool) {
-	if p.fresh == nil {
-		return c, false
+	if p.current != nil {
+		return *p.current, nil
 	}
-	return *p.fresh, true
+	return c, nil
 }
