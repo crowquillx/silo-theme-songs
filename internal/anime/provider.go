@@ -466,6 +466,49 @@ func (a *Adapter) Claims(ctx context.Context, targets []pluginapp.Target) (bool,
 	return false, nil
 }
 
+// Plan lets the AnimeThemes client answer several of the coming targets with
+// one request. Each target is resolved only when a request has room for it,
+// with the mapping data in use at that time.
+func (a *Adapter) Plan(targets []pluginapp.Target) {
+	a.themes.ReadAhead(func() []int {
+		for len(targets) > 0 {
+			t := targets[0]
+			if _, ok := fileMatch(t); !ok && t.Season != nil && !a.refreshed() {
+				// Claims or Select updates the mapping data first.
+				return nil
+			}
+			targets = targets[1:]
+			// Select reports the targets that do not resolve.
+			mapped, e := a.resolve(t)
+			if e != nil || mapped.Status != mapping.Resolved {
+				continue
+			}
+			if ids, e := aniDBIDs(mapped); e == nil && len(ids) > 0 {
+				return ids
+			}
+		}
+		return nil
+	})
+}
+
+func (a *Adapter) refreshed() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return !a.lastRefresh.IsZero()
+}
+
+func aniDBIDs(mapped mapping.Result) ([]int, error) {
+	ids := make([]int, 0, len(mapped.Matches))
+	for _, m := range mapped.Matches {
+		id, e := strconv.Atoi(m.AniDBID)
+		if e != nil {
+			return nil, e
+		}
+		ids = append(ids, id)
+	}
+	return ids, nil
+}
+
 func (a *Adapter) Select(ctx context.Context, t pluginapp.Target) ([]pluginapp.Candidate, error) {
 	if t.Season == nil && len(a.config.SeriesFallback[t.Item.ID]) == 0 {
 		return nil, nil
@@ -486,13 +529,9 @@ func (a *Adapter) Select(ctx context.Context, t pluginapp.Target) ([]pluginapp.C
 	if mapped.Status != mapping.Resolved {
 		return nil, nil
 	}
-	ids := make([]int, 0, len(mapped.Matches))
-	for _, m := range mapped.Matches {
-		id, e := strconv.Atoi(m.AniDBID)
-		if e != nil {
-			return nil, e
-		}
-		ids = append(ids, id)
+	ids, e := aniDBIDs(mapped)
+	if e != nil {
+		return nil, e
 	}
 	found, e := a.themes.LookupAniDB(ctx, ids)
 	if e != nil {
@@ -564,3 +603,4 @@ func (a *Adapter) Preflight(ctx context.Context, c pluginapp.Candidate) error {
 var _ pluginapp.Factory = New
 var _ pluginapp.Provider = (*Adapter)(nil)
 var _ pluginapp.Claimer = (*Adapter)(nil)
+var _ pluginapp.Planner = (*Adapter)(nil)

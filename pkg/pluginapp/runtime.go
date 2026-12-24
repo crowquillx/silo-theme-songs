@@ -606,6 +606,9 @@ type run struct {
 	// deferred holds AnimeThemes' state while the separate AnimeThemes
 	// plugin runs, so the series it already manages are left alone.
 	deferred *source
+	// animeTargets holds the targets of each series in the current library
+	// that AnimeThemes is asked about.
+	animeTargets map[string][]Target
 }
 
 // extractionPaused explains a download skipped while the extractor circuit
@@ -689,6 +692,9 @@ func (s *Server) Execute(ctx context.Context, mode string, only map[string][]str
 	}
 	sources := []*source{general}
 	if anime != nil {
+		if p, ok := anime.provider.(Planner); ok {
+			defer p.Plan(nil)
+		}
 		sources = append(sources, anime)
 	}
 	if !r.preview {
@@ -766,6 +772,9 @@ func (s *Server) Execute(ctx context.Context, mode string, only map[string][]str
 			for _, src := range sources {
 				s.maintain(r, src, lib.ID)
 			}
+		}
+		if anime != nil {
+			s.planAnime(r, inv, general, anime)
 		}
 		for i, item := range inv.Items {
 			if e := ctx.Err(); e != nil {
@@ -915,6 +924,36 @@ func seasonTargets(inv siloapi.Inventory, item siloapi.Item) []Target {
 	return targets
 }
 
+// planAnime collects the targets of the library's series that processItem will
+// ask AnimeThemes about and announces them to the provider. A series no
+// mapping knows is announced too; the provider finds nothing to look up in it.
+func (s *Server) planAnime(r *run, inv siloapi.Inventory, general, anime *source) {
+	r.animeTargets = map[string][]Target{}
+	var plan []Target
+	if r.cfg.animeLibrary(inv.Library.ID) {
+		managed := map[string]bool{}
+		for _, record := range general.engine.Records() {
+			if record.Status != engine.Failed {
+				managed[record.Destination.ItemID] = true
+			}
+		}
+		for _, item := range inv.Items {
+			if r.ctx.Err() != nil {
+				return
+			}
+			if item.Type != "series" || managed[item.ID] || slices.Contains(r.cfg.ExcludeItems, item.ID) {
+				continue
+			}
+			targets := append([]Target{{Item: item}}, seasonTargets(inv, item)...)
+			r.animeTargets[item.ID] = targets
+			plan = append(plan, targets...)
+		}
+	}
+	if p, ok := anime.provider.(Planner); ok {
+		p.Plan(plan)
+	}
+}
+
 // processItem picks the source for an item and handles its targets. Series
 // that AnimeThemes maps get season themes from it; everything else gets one
 // theme from ThemerrDB. An item keeps the source that already manages it.
@@ -922,8 +961,7 @@ func (s *Server) processItem(r *run, inv siloapi.Inventory, item siloapi.Item, g
 	if slices.Contains(r.cfg.ExcludeItems, item.ID) || managesItem(r.deferred, item.ID) {
 		return
 	}
-	if item.Type == "series" && anime != nil && r.cfg.animeLibrary(inv.Library.ID) && !managesItem(general, item.ID) {
-		targets := append([]Target{{Item: item}}, seasonTargets(inv, item)...)
+	if targets := r.animeTargets[item.ID]; len(targets) > 0 && !managesItem(general, item.ID) {
 		claimed := managesItem(anime, item.ID)
 		if !claimed {
 			claimed = true

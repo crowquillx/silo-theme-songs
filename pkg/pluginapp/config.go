@@ -395,6 +395,14 @@ type Claimer interface {
 	Claims(context.Context, []Target) (bool, error)
 }
 
+// Planner is implemented by the AnimeThemes provider. Plan announces the
+// targets the run is about to select, in order, so that the provider can look
+// up several with one request. It replaces the previous plan and sends nothing
+// itself; targets may still be skipped.
+type Planner interface {
+	Plan([]Target)
+}
+
 // StatusReporter is implemented by the AnimeThemes provider. Status
 // describes the mapping data it uses, for the Theme Songs page.
 type StatusReporter interface {

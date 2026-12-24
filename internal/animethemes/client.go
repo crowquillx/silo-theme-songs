@@ -90,6 +90,8 @@ type Options struct{ OP, ED, AllDistinct, AllowSpoiler, AllowNSFW, AllowOverlap 
 type cacheEntry struct {
 	anime  []Anime
 	expiry time.Time
+	// ahead marks an answer that was read ahead and not asked for yet.
+	ahead bool
 }
 type Client struct {
 	HTTP *http.Client
@@ -102,6 +104,7 @@ type Client struct {
 	PageSize int
 	mu       sync.Mutex
 	cache    map[int]cacheEntry
+	ahead    readAhead
 }
 
 func NewClient(httpClient *http.Client) *Client {
@@ -219,14 +222,15 @@ func (c *Client) endpoint() (*url.URL, error) {
 	return u, nil
 }
 
-// request posts one GraphQL query and decodes its data into out. A response
-// with GraphQL errors is refused whole, so partial data is never cached.
-func (c *Client) request(ctx context.Context, endpoint *url.URL, query string, variables map[string]any, out any) error {
+// request posts one GraphQL query, at most attempts times while the service
+// is busy, and decodes its data into out. A response with GraphQL errors is
+// refused whole, so partial data is never cached.
+func (c *Client) request(ctx context.Context, endpoint *url.URL, attempts int, query string, variables map[string]any, out any) error {
 	body, e := json.Marshal(map[string]any{"query": query, "variables": variables})
 	if e != nil {
 		return e
 	}
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 1; attempt <= attempts; attempt++ {
 		requestCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		req, e := http.NewRequestWithContext(requestCtx, http.MethodPost, endpoint.String(), bytes.NewReader(body))
 		if e != nil {
@@ -255,7 +259,10 @@ func (c *Client) request(ctx context.Context, endpoint *url.URL, query string, v
 			io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			resp.Body.Close()
 			cancel()
-			if attempt == 2 {
+			if attempt == attempts {
+				if resp.StatusCode == http.StatusTooManyRequests {
+					return errThrottled
+				}
 				return fmt.Errorf("AnimeThemes HTTP %d; retry later", resp.StatusCode)
 			}
 			budgetCtx, budgetCancel := context.WithTimeout(ctx, 15*time.Second)
@@ -308,6 +315,11 @@ func (c *Client) request(ctx context.Context, endpoint *url.URL, query string, v
 
 const maxResponse = 16 << 20
 
+// maxAttempts is how often one lookup asks a busy service.
+const maxAttempts = 3
+
+var errThrottled = errors.New("AnimeThemes HTTP 429; retry later")
+
 // pager fetches the later pages of nested lists that filled their first page,
 // within a request budget shared by one batch.
 type pager struct {
@@ -324,7 +336,7 @@ func (p *pager) query(query string, variables map[string]any, out any) error {
 	}
 	p.budget--
 	variables["n"] = p.size
-	return p.c.request(p.ctx, p.endpoint, query, variables, out)
+	return p.c.request(p.ctx, p.endpoint, maxAttempts, query, variables, out)
 }
 
 // completeAnime fetches the remaining theme pages of an anime found through
@@ -409,7 +421,10 @@ func (p *pager) completeVideos(entry *gqlEntry) error {
 	return nil
 }
 
-func (c *Client) lookupBatch(ctx context.Context, ids []int) (map[int][]Anime, error) {
+// lookupBatch asks for all IDs with one query. Reading ahead spends exactly
+// one request: it is not retried, and an ID whose anime has more pages is left
+// out of the result, so that its own lookup fetches them.
+func (c *Client) lookupBatch(ctx context.Context, ids []int, ahead bool) (map[int][]Anime, error) {
 	endpoint, e := c.endpoint()
 	if e != nil {
 		return nil, e
@@ -422,6 +437,10 @@ func (c *Client) lookupBatch(ctx context.Context, ids []int) (map[int][]Anime, e
 	if maxPages <= 0 {
 		maxPages = 20
 	}
+	attempts := maxAttempts
+	if ahead {
+		attempts, maxPages = 1, 0
+	}
 	wanted := map[int]bool{}
 	for _, id := range ids {
 		wanted[id] = true
@@ -429,7 +448,7 @@ func (c *Client) lookupBatch(ctx context.Context, ids []int) (map[int][]Anime, e
 	var data struct {
 		Find *[]gqlAnime `json:"findAnimeByExternalSite"`
 	}
-	if e := c.request(ctx, endpoint, lookupQuery, map[string]any{"ids": ids, "n": size}, &data); e != nil {
+	if e := c.request(ctx, endpoint, attempts, lookupQuery, map[string]any{"ids": ids, "n": size}, &data); e != nil {
 		return nil, e
 	}
 	if data.Find == nil {
@@ -437,6 +456,7 @@ func (c *Client) lookupBatch(ctx context.Context, ids []int) (map[int][]Anime, e
 	}
 	p := &pager{c: c, ctx: ctx, endpoint: endpoint, size: size, budget: maxPages}
 	out := make(map[int][]Anime, len(ids))
+	incomplete := []int{}
 	for _, g := range *data.Find {
 		matched := []int{}
 		for _, r := range g.Resources.Nodes {
@@ -448,6 +468,10 @@ func (c *Client) lookupBatch(ctx context.Context, ids []int) (map[int][]Anime, e
 			continue
 		}
 		if e := p.completeAnime(&g, matched[0]); e != nil {
+			if ahead {
+				incomplete = append(incomplete, matched...)
+				continue
+			}
 			return nil, e
 		}
 		a := g.convert()
@@ -455,9 +479,13 @@ func (c *Client) lookupBatch(ctx context.Context, ids []int) (map[int][]Anime, e
 			out[id] = append(out[id], a)
 		}
 	}
-	for id, list := range out {
-		slices.SortFunc(list, func(a, b Anime) int { return a.ID - b.ID })
-		out[id] = list
+	for _, id := range ids {
+		if slices.Contains(incomplete, id) {
+			delete(out, id)
+			continue
+		}
+		slices.SortFunc(out[id], func(a, b Anime) int { return a.ID - b.ID })
+		out[id] = out[id] // an ID without anime is an answer too
 	}
 	return out, nil
 }
@@ -481,43 +509,66 @@ func (c *Client) LookupAniDB(ctx context.Context, ids []int) (map[int][]Anime, e
 		keys = append(keys, id)
 	}
 	slices.Sort(keys)
-	out := make(map[int][]Anime, len(keys))
-	missing := []int{}
-	now := time.Now()
-	c.mu.Lock()
-	if c.cache == nil {
-		c.cache = make(map[int]cacheEntry)
+	out, missing := c.cached(keys)
+	if len(missing) > 0 && c.readAhead(ctx, keys) {
+		out, missing = c.cached(keys)
 	}
-	for _, id := range keys {
-		if hit, ok := c.cache[id]; ok && now.Before(hit.expiry) {
-			out[id] = copyAnime(hit.anime)
-		} else {
-			missing = append(missing, id)
-		}
-	}
-	c.mu.Unlock()
 	for start := 0; start < len(missing); start += batchSize {
 		end := min(start+batchSize, len(missing))
-		batch, e := c.lookupBatch(ctx, missing[start:end])
+		batch, e := c.lookupBatch(ctx, missing[start:end], false)
 		if e != nil {
 			return nil, e
 		}
-		c.mu.Lock()
-		for _, id := range missing[start:end] {
-			list := copyAnime(batch[id])
-			out[id] = list
-			ttl := c.PositiveTTL
-			if len(list) == 0 {
-				ttl = c.NegativeTTL
-			}
-			if ttl <= 0 {
-				ttl = time.Hour
-			}
-			c.cache[id] = cacheEntry{list, time.Now().Add(ttl)}
+		c.store(batch, false)
+		for id, list := range batch {
+			out[id] = copyAnime(list)
 		}
-		c.mu.Unlock()
 	}
 	return out, nil
+}
+
+// cached returns the live answers among keys and the IDs without one.
+func (c *Client) cached(keys []int) (out map[int][]Anime, missing []int) {
+	out = make(map[int][]Anime, len(keys))
+	now := time.Now()
+	saved := false
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, id := range keys {
+		hit, ok := c.cache[id]
+		if !ok || !now.Before(hit.expiry) {
+			missing = append(missing, id)
+			continue
+		}
+		out[id] = copyAnime(hit.anime)
+		if hit.ahead {
+			saved = true
+			hit.ahead = false
+			c.cache[id] = hit
+		}
+	}
+	if saved && len(missing) == 0 {
+		c.ahead.spare = min(c.ahead.spare+1, maxSpare)
+	}
+	return out, missing
+}
+
+func (c *Client) store(answers map[int][]Anime, ahead bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cache == nil {
+		c.cache = make(map[int]cacheEntry)
+	}
+	for id, list := range answers {
+		ttl := c.PositiveTTL
+		if len(list) == 0 {
+			ttl = c.NegativeTTL
+		}
+		if ttl <= 0 {
+			ttl = time.Hour
+		}
+		c.cache[id] = cacheEntry{anime: list, expiry: time.Now().Add(ttl), ahead: ahead}
+	}
 }
 
 func audioExt(a Audio) string {
