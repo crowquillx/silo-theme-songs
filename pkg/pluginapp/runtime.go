@@ -183,6 +183,8 @@ type Server struct {
 	confirmWaits []time.Duration
 	scanned      map[string]bool
 	scanTimer    *time.Timer
+	// looking is set while runNewItems lists libraries.
+	looking bool
 	// keepAlive tells the host the plugin is still working, every
 	// keepAliveEvery while a run lasts; see hostKeepAlive.
 	keepAlive      func(context.Context) error
@@ -704,7 +706,7 @@ func (s *Server) Execute(ctx context.Context, mode string, only map[string][]str
 			}
 		}
 	}
-	read := map[string][]string{}
+	read, unread := map[string][]string{}, map[string][]string{}
 	// unwritable marks a run that skipped a library Silo cannot write to.
 	// The fix is a setting outside Silo, so the run does not count as the
 	// day's full run and the next hourly check tries again.
@@ -761,6 +763,7 @@ func (s *Server) Execute(ctx context.Context, mode string, only map[string][]str
 			report.Errors = append(report.Errors, fmt.Sprintf("Partial run: %d of %d items in library %s could not be read from Silo and were skipped. The next run tries them again.", n, n+len(inv.Items), lib.Name))
 			for _, u := range inv.Unread {
 				report.add(unreadRow(u))
+				unread[lib.ID] = append(unread[lib.ID], u.ID)
 			}
 		}
 		ids := make([]string, 0, len(inv.Items))
@@ -800,7 +803,7 @@ func (s *Server) Execute(ctx context.Context, mode string, only map[string][]str
 		for _, lib := range selected {
 			libIDs = append(libIDs, lib.ID)
 		}
-		if e := recordRun(settings, only == nil, read, libIDs); e != nil {
+		if e := recordRun(settings, only == nil, read, unread, libIDs); e != nil {
 			report.Errors = append(report.Errors, "cannot save the run schedule: "+e.Error())
 		}
 	}

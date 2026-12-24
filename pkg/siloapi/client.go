@@ -237,7 +237,9 @@ type RequestError struct {
 	// have: a timeout, a broken connection or an HTTP 5xx answer. Rate limits
 	// are not included, as they concern every request.
 	Transient bool
-	Err       error
+	// Status is the HTTP status Silo refused the read with, or 0.
+	Status int
+	Err    error
 }
 
 func (e *RequestError) Error() string { return "GET " + e.Endpoint + ": " + e.Err.Error() }
@@ -295,7 +297,7 @@ func (c *Client) attempt(ctx context.Context, u *url.URL, profile string, out an
 	defer resp.Body.Close()
 	if code := resp.StatusCode; code != http.StatusOK {
 		retry = code == http.StatusTooManyRequests || code == http.StatusBadGateway || code == http.StatusServiceUnavailable || code == http.StatusGatewayTimeout
-		return &RequestError{Transient: code >= 500, Err: fmt.Errorf("Silo read returned HTTP %d", code)}, retry
+		return &RequestError{Transient: code >= 500, Status: code, Err: fmt.Errorf("Silo read returned HTTP %d", code)}, retry
 	}
 	b, e := io.ReadAll(io.LimitReader(resp.Body, 16<<20+1))
 	if e != nil {
@@ -318,6 +320,15 @@ func (c *Client) timedOut() *RequestError {
 }
 
 func pages[T any](ctx context.Context, c *Client, path string, q url.Values, paginated bool) ([]T, error) {
+	rows, _, err := pagesUntil[T](ctx, c, path, q, paginated, nil)
+	return rows, err
+}
+
+// pagesUntil reads a collection until its last page or until enough, when not
+// nil, returns true for a page and the collection's exact total. It is not
+// asked when Silo gives no exact total. all reports whether every page was
+// read.
+func pagesUntil[T any](ctx context.Context, c *Client, path string, q url.Values, paginated bool, enough func(page []T, total int) bool) (result []T, all bool, err error) {
 	if q == nil {
 		q = url.Values{}
 	}
@@ -325,7 +336,6 @@ func pages[T any](ctx context.Context, c *Client, path string, q url.Values, pag
 		q.Set("limit", "100")
 	}
 	seen := map[string]bool{}
-	var result []T
 	for page := 0; page < 10000; page++ {
 		var data struct {
 			Items []T `json:"items"`
@@ -333,30 +343,35 @@ func pages[T any](ctx context.Context, c *Client, path string, q url.Values, pag
 				Next string `json:"next_cursor"`
 				More bool   `json:"has_more"`
 			} `json:"page"`
+			Total int  `json:"total"`
+			Exact bool `json:"total_exact"`
 		}
 		if e := c.get(ctx, path, q, &data); e != nil {
-			return nil, e
+			return nil, false, e
 		}
 		if data.Items == nil {
-			return nil, errors.New("Silo collection is missing items")
+			return nil, false, errors.New("Silo collection is missing items")
 		}
 		result = append(result, data.Items...)
 		if len(result) > 1000000 {
-			return nil, errors.New("Silo inventory limit exceeded")
+			return nil, false, errors.New("Silo inventory limit exceeded")
 		}
 		if data.Page == nil || (!data.Page.More && data.Page.Next == "") {
-			return result, nil
+			return result, true, nil
 		}
 		if !paginated {
-			return nil, errors.New("bounded Silo collection unexpectedly requires pagination")
+			return nil, false, errors.New("bounded Silo collection unexpectedly requires pagination")
 		}
 		if !data.Page.More || data.Page.Next == "" || seen[data.Page.Next] || len(data.Items) == 0 {
-			return nil, errors.New("incomplete or repeated Silo pagination")
+			return nil, false, errors.New("incomplete or repeated Silo pagination")
+		}
+		if enough != nil && data.Exact && enough(data.Items, data.Total) {
+			return result, false, nil
 		}
 		seen[data.Page.Next] = true
 		q.Set("cursor", data.Page.Next)
 	}
-	return nil, errors.New("Silo pagination limit exceeded")
+	return nil, false, errors.New("Silo pagination limit exceeded")
 }
 func (c *Client) Libraries(ctx context.Context) ([]Library, error) {
 	return pages[Library](ctx, c, "/libraries", nil, false)
@@ -473,13 +488,40 @@ func (c *Client) ItemIDs(ctx context.Context, lib Library) ([]string, error) {
 	if e != nil {
 		return nil, e
 	}
+	return itemIDs(rows), nil
+}
+
+// NewestItemIDs lists the movies and series in a library, the last added
+// first, until enough returns true for the IDs of a page and the library's
+// exact number of movies and series. all reports whether it listed the whole
+// library. A Silo that refuses the query is asked for the whole library as
+// ItemIDs does.
+func (c *Client) NewestItemIDs(ctx context.Context, lib Library, enough func(page []string, total int) bool) (ids []string, all bool, err error) {
+	// The type keeps other kinds of items a mixed library holds out of the
+	// total.
+	q := url.Values{"library_id": {lib.ID}, "type": {"video"}, "sort": {"-added_at"}}
+	rows, all, err := pagesUntil(ctx, c, "/catalog", q, true, func(page []Item, total int) bool {
+		return enough(itemIDs(page), total)
+	})
+	var refused *RequestError
+	if errors.As(err, &refused) && (refused.Status == http.StatusBadRequest || refused.Status == http.StatusUnprocessableEntity) {
+		ids, err = c.ItemIDs(ctx, lib)
+		return ids, err == nil, err
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return itemIDs(rows), all, nil
+}
+
+func itemIDs(rows []Item) []string {
 	ids := make([]string, 0, len(rows))
 	for _, row := range rows {
 		if row.Type == "movie" || row.Type == "series" {
 			ids = append(ids, row.ID)
 		}
 	}
-	return ids, nil
+	return ids
 }
 
 // InventoryItems reads the listed items of a library and reports each item
