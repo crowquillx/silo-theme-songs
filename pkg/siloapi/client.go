@@ -87,6 +87,9 @@ type Inventory struct {
 	// are in none of the fields above. The resolver finds their videos on
 	// disk as unknown ones, so a folder they share is still refused.
 	Unread []Unread
+	// Listed holds the items known only from Silo's catalog listing. Nothing
+	// may be written for them; see ListedInventory.
+	Listed map[string]bool
 }
 
 // Unread is an item a library read had to leave out.
@@ -154,6 +157,8 @@ type ProfileLimits struct {
 	ExcludedTags     []string
 	MaxContentRating string
 	MaxAdvisoryAge   int
+	// MaxPlaybackQuality hides the files above it, but not their titles.
+	MaxPlaybackQuality string
 }
 
 // Any reports whether the profile has a limit that hides titles.
@@ -175,6 +180,7 @@ func (c *Client) ProfileLimits(ctx context.Context) (limits ProfileLimits, ok bo
 			ExcludedTags     []string `json:"excluded_tags"`
 			MaxContentRating string   `json:"max_content_rating"`
 			MaxAdvisoryAge   *int     `json:"max_advisory_age"`
+			MaxQuality       string   `json:"max_playback_quality"`
 		} `json:"items"`
 	}
 	if err := c.request(ctx, "/profiles", nil, "", &v); err != nil {
@@ -184,7 +190,7 @@ func (c *Client) ProfileLimits(ctx context.Context) (limits ProfileLimits, ok bo
 		if p.ID != id {
 			continue
 		}
-		limits = ProfileLimits{Name: p.Name, ExcludedTags: p.ExcludedTags, MaxContentRating: p.MaxContentRating}
+		limits = ProfileLimits{Name: p.Name, ExcludedTags: p.ExcludedTags, MaxContentRating: p.MaxContentRating, MaxPlaybackQuality: p.MaxQuality}
 		if p.MaxAdvisoryAge != nil {
 			limits.MaxAdvisoryAge = *p.MaxAdvisoryAge
 		}
@@ -324,8 +330,22 @@ func pages[T any](ctx context.Context, c *Client, path string, q url.Values, pag
 	if paginated {
 		q.Set("limit", "100")
 	}
-	seen := map[string]bool{}
 	var result []T
+	e := eachPage(ctx, c, path, q, paginated, func(items []T) error {
+		result = append(result, items...)
+		return nil
+	})
+	if e != nil {
+		return nil, e
+	}
+	return result, nil
+}
+
+// eachPage reads a collection and passes on the items of each page. It
+// changes q.
+func eachPage[T any](ctx context.Context, c *Client, path string, q url.Values, paginated bool, use func([]T) error) error {
+	seen := map[string]bool{}
+	total := 0
 	for page := 0; page < 10000; page++ {
 		var data struct {
 			Items []T `json:"items"`
@@ -335,28 +355,30 @@ func pages[T any](ctx context.Context, c *Client, path string, q url.Values, pag
 			} `json:"page"`
 		}
 		if e := c.get(ctx, path, q, &data); e != nil {
-			return nil, e
+			return e
 		}
 		if data.Items == nil {
-			return nil, errors.New("Silo collection is missing items")
+			return errors.New("Silo collection is missing items")
 		}
-		result = append(result, data.Items...)
-		if len(result) > 1000000 {
-			return nil, errors.New("Silo inventory limit exceeded")
+		if total += len(data.Items); total > 1000000 {
+			return errors.New("Silo inventory limit exceeded")
+		}
+		if e := use(data.Items); e != nil {
+			return e
 		}
 		if data.Page == nil || (!data.Page.More && data.Page.Next == "") {
-			return result, nil
+			return nil
 		}
 		if !paginated {
-			return nil, errors.New("bounded Silo collection unexpectedly requires pagination")
+			return errors.New("bounded Silo collection unexpectedly requires pagination")
 		}
 		if !data.Page.More || data.Page.Next == "" || seen[data.Page.Next] || len(data.Items) == 0 {
-			return nil, errors.New("incomplete or repeated Silo pagination")
+			return errors.New("incomplete or repeated Silo pagination")
 		}
 		seen[data.Page.Next] = true
 		q.Set("cursor", data.Page.Next)
 	}
-	return nil, errors.New("Silo pagination limit exceeded")
+	return errors.New("Silo pagination limit exceeded")
 }
 func (c *Client) Libraries(ctx context.Context) ([]Library, error) {
 	return pages[Library](ctx, c, "/libraries", nil, false)
@@ -513,7 +535,7 @@ func (c *Client) ItemInventory(ctx context.Context, lib Library, id string) (Inv
 }
 
 func newInventory(lib Library) Inventory {
-	return Inventory{Library: lib, Seasons: map[string][]Season{}, Refusals: map[string]string{}, Unmatched: map[string][]File{}}
+	return Inventory{Library: lib, Seasons: map[string][]Season{}, Refusals: map[string]string{}, Unmatched: map[string][]File{}, Listed: map[string]bool{}}
 }
 
 // itemReader returns a function that adds one item to inv. An item that fails

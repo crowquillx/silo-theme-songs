@@ -603,6 +603,11 @@ type run struct {
 	misses int
 	// scanUnavailable stops scan requests to a Silo without the API.
 	scanUnavailable bool
+	// listing allows reading libraries through Silo's catalog listing.
+	listing bool
+	// choices holds the sources' answers for the item being processed, when
+	// it may be processed twice.
+	choices map[string]choice
 	// deferred holds AnimeThemes' state while the separate AnimeThemes
 	// plugin runs, so the series it already manages are left alone.
 	deferred *source
@@ -660,8 +665,12 @@ func (s *Server) Execute(ctx context.Context, mode string, only map[string][]str
 	}
 	if limits, ok, e := api.ProfileLimits(ctx); e != nil {
 		s.log.Warn("profile limits unavailable", "error", e)
-	} else if ok && limits.Any() {
-		report.notice(profileLimitsNotice(limits))
+	} else if ok {
+		// The listing also has the files such a profile may not play.
+		r.listing = limits.MaxPlaybackQuality == ""
+		if limits.Any() {
+			report.notice(profileLimitsNotice(limits))
+		}
 	}
 	settings := cfg // as configured, for the run schedule
 	cfg.Policy = cfg.policy(libs)
@@ -740,50 +749,47 @@ func (s *Server) Execute(ctx context.Context, mode string, only map[string][]str
 		if only != nil {
 			inv, err = api.InventoryItems(ctx, lib, only[lib.ID], progress)
 		} else {
-			inv, err = api.InventoryProgress(ctx, lib, progress)
+			inv, err = s.readLibrary(r, lib, progress)
 		}
 		if ctx.Err() != nil {
 			report.State = "cancelled"
 			return
 		}
+		row, problem := len(report.Rows), len(report.Errors)
+		listed := len(inv.Listed) > 0
+		if err == nil {
+			if !r.preview {
+				for _, src := range sources {
+					s.maintain(r, src, lib.ID)
+				}
+			}
+			err = s.processLibrary(r, &inv, general, anime)
+		}
 		for _, u := range inv.Unread {
 			s.log.Warn("item read failed", "library", lib.Name, "item", u.Title, "content_id", u.ID, "endpoint", u.Err.Endpoint, "error", u.Err.Err)
 		}
+		if ctx.Err() != nil {
+			reportUnread(&report, inv, row, problem)
+			report.State = "cancelled"
+			return
+		}
 		if err != nil {
 			s.log.Warn("library read failed", "library", lib.Name, "error", err)
-			report.add(Row{Item: lib.Name, Action: "refused", Reason: err.Error()})
+			checked := "none of its items were checked"
+			if listed {
+				checked = "the rest of its items were not checked"
+			}
+			report.Rows = slices.Insert(report.Rows, row, Row{Item: lib.Name, Action: "refused", Reason: err.Error()})
 			report.Partial = true
-			report.Errors = append(report.Errors, "Partial run: library "+lib.Name+" could not be read, so none of its items were checked. The next run tries again.")
+			report.Errors = slices.Insert(report.Errors, problem, "Partial run: library "+lib.Name+" could not be read, so "+checked+". The next run tries again.")
 			continue
 		}
-		if n := len(inv.Unread); n > 0 {
-			report.Partial = true
-			report.Errors = append(report.Errors, fmt.Sprintf("Partial run: %d of %d items in library %s could not be read from Silo and were skipped. The next run tries them again.", n, n+len(inv.Items), lib.Name))
-			for _, u := range inv.Unread {
-				report.add(unreadRow(u))
-			}
-		}
+		reportUnread(&report, inv, row, problem)
 		ids := make([]string, 0, len(inv.Items))
 		for _, item := range inv.Items {
 			ids = append(ids, item.ID)
 		}
 		read[lib.ID] = ids
-		if !r.preview {
-			for _, src := range sources {
-				s.maintain(r, src, lib.ID)
-			}
-		}
-		if anime != nil {
-			s.planAnime(r, inv, general, anime)
-		}
-		for i, item := range inv.Items {
-			if e := ctx.Err(); e != nil {
-				report.State = "cancelled"
-				return
-			}
-			s.setProgress("%s: checking %s, %d of %d items, %d downloaded", taskName(mode), lib.Name, i, len(inv.Items), report.Downloaded)
-			s.processItem(r, inv, item, general, anime)
-		}
 	}
 	if unwritable {
 		report.Errors = append(report.Errors, "Silo's Docker Compose file mounts media read-only; remove :ro from the media volume and recreate the container.")
@@ -954,11 +960,16 @@ func (s *Server) planAnime(r *run, inv siloapi.Inventory, general, anime *source
 	}
 }
 
+// skips reports whether an item is left alone whatever its files are.
+func (r *run) skips(item siloapi.Item) bool {
+	return slices.Contains(r.cfg.ExcludeItems, item.ID) || managesItem(r.deferred, item.ID)
+}
+
 // processItem picks the source for an item and handles its targets. Series
 // that AnimeThemes maps get season themes from it; everything else gets one
 // theme from ThemerrDB. An item keeps the source that already manages it.
 func (s *Server) processItem(r *run, inv siloapi.Inventory, item siloapi.Item, general, anime *source) {
-	if slices.Contains(r.cfg.ExcludeItems, item.ID) || managesItem(r.deferred, item.ID) {
+	if r.skips(item) {
 		return
 	}
 	if targets := r.animeTargets[item.ID]; len(targets) > 0 && !managesItem(general, item.ID) {
@@ -967,7 +978,7 @@ func (s *Server) processItem(r *run, inv siloapi.Inventory, item siloapi.Item, g
 			claimed = true
 			if c, ok := anime.provider.(Claimer); ok {
 				var err error
-				if claimed, err = c.Claims(r.ctx, targets); err != nil {
+				if claimed, err = r.claims(anime, c, targets); err != nil {
 					r.report.add(Row{Item: item.Title, ItemID: item.ID, Season: -1, Action: "source_unavailable", Reason: "AnimeThemes: " + err.Error()})
 					return
 				}
@@ -976,6 +987,9 @@ func (s *Server) processItem(r *run, inv siloapi.Inventory, item siloapi.Item, g
 		if claimed {
 			for _, target := range targets {
 				s.processTarget(r, anime, inv, item, target)
+				if inv.Listed[item.ID] && !settledRows(r.report.Rows) {
+					return
+				}
 			}
 			return
 		}
@@ -992,10 +1006,11 @@ func (s *Server) processTarget(r *run, src *source, inv siloapi.Inventory, item 
 		sn = target.Season.Number
 	}
 	row := Row{Item: item.Title, ItemID: item.ID, Season: sn}
+	listed := inv.Listed[item.ID]
 	resolve := func() ([]destinations.Destination, bool) {
 		dests, err := r.cfg.Policy.Resolve(inv, item, target.Season)
 		var link *destinations.UnknownSymlinkError
-		if errors.As(err, &link) {
+		if errors.As(err, &link) && !listed {
 			// Shoko's VFS and similar tools add episode symlinks while a
 			// long run is under way. Read the item's files again and retry
 			// once; a symlink Silo still does not list waits for the next
@@ -1030,7 +1045,7 @@ func (s *Server) processTarget(r *run, src *source, inv siloapi.Inventory, item 
 			return
 		}
 	}
-	candidates, err := src.provider.Select(ctx, target)
+	candidates, err := r.selectThemes(ctx, src, target)
 	if err != nil {
 		var review *provider.ReviewRequired
 		if errors.As(err, &review) {
@@ -1113,6 +1128,12 @@ func (s *Server) processTarget(r *run, src *source, inv siloapi.Inventory, item 
 					out.Action = "destination_unconfirmed"
 					out.Reason = "downloaded; waiting for Silo to list it"
 				}
+				report.add(out)
+				continue
+			}
+			if listed {
+				// Only a full read may lead to a download; see settled.
+				out.Action = "would_download"
 				report.add(out)
 				continue
 			}

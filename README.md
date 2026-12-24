@@ -105,11 +105,17 @@ Use separate movie or series folders, with `Season NN` or `Specials` folders ins
 
 A folder that holds a video Silo does not list for the item is left alone, since the plugin cannot tell what the video is. Files and folders Silo never scans do not count: hidden ones, whose names start with a dot, such as the `._` files macOS writes to network shares, the `@eaDir`, `#recycle`, `@Recycle`, `$RECYCLE.BIN` and `__MACOSX` folders, and anything Silo's `.nomedia`, `.ignore` and `.siloignore` files exclude. Only the containers Silo catalogs count as video, so DVD VOBs, disc images, RealMedia, `.strm` files and the clips in a Blu-ray `BDMV/STREAM` folder are not unknown videos. An item whose own folder Silo's ignore files exclude gets no themes, since Silo would never find them.
 
+### How the plugin reads a library
+
+On Silo versions whose administrator catalog listing includes file paths (November 2026 and later), a full run reads each library from that listing, 200 movies, series and episodes per request. Items that need nothing are reported from it: their theme is in place, their folder has your own theme, or the source has none. The plugin reads every other item in full before it reports it or downloads anything, and once more right before it saves a file. A run on a large library whose themes are in place then sends Silo a small fraction of the requests it otherwise would.
+
+The listing leaves out rows Silo keeps for files it no longer finds and the folder Silo recorded for each file. If one of those is why an item would be refused, an item that already has its theme is still reported as `discovered`, `preserved` or without a theme. The plugin reads every item in full, as before, when Silo has no such listing, refuses it to the API key or fails while listing, and when the profile has a playback quality limit.
+
 ### When Silo is slow to answer
 
 Each request to Silo's API may take 30 seconds; **Silo API timeout** in the advanced settings changes that, from 10 to 300. A request that times out is sent once more, and one that fails with a broken connection or HTTP 502, 503 or 504 up to twice more.
 
-An item that still cannot be read because of a timeout, a broken connection or an HTTP 5xx answer is skipped, and the rest of its library is processed. The Theme Songs page then calls the run a partial run and lists the item as `read_failed`, and the log names its content ID and the API endpoint. The next full run tries it again, as does the next run for new items in that library. A folder that also holds a skipped item's video still gets no theme, since that video counts as unknown. When ten items in a row fail, or Silo refuses a request or limits the request rate, the plugin gives up on the library until the next run.
+An item that still cannot be read because of a timeout, a broken connection or an HTTP 5xx answer is skipped, and the rest of its library is processed. The Theme Songs page then calls the run a partial run and lists the item as `read_failed`, and the log names its content ID and the API endpoint. The next full run tries it again, as does the next run for new items in that library. A folder that also holds a skipped item's video still gets no theme, since that video counts as unknown. When ten items in a row fail, or Silo refuses a request or limits the request rate, the plugin gives up on the library until the next run. The report keeps what it had already done there.
 
 ### How Silo runs the plugin
 

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -43,19 +44,113 @@ type fakeSilo struct {
 	served func(path string)
 	// profile is the primary profile GET /profiles lists.
 	profile map[string]any
-	// failed is a path that answers HTTP 500.
+	// failed is a path that answers HTTP 500; a final * stands for any rest.
 	failed string
+	// noListing withdraws the administrator catalog listing.
+	noListing bool
+	// pageSize is the rows in a listing page; 0 means all.
+	pageSize int
+	// beforePage, if set, runs with the lock held before each listing page,
+	// counted from 0, and may answer it with an HTTP error status.
+	beforePage func(page int) int
 }
 
 type fakeItem struct {
 	id, kind, title, tvdb string
 	dir                   string
 	videos                []fakeVideo
+	// hidden leaves the title out of what the profile sees.
+	hidden bool
+	// unlisted leaves the item out of the administrator listing.
+	unlisted bool
 }
 
 type fakeVideo struct {
 	id, path        string
 	season, episode int
+	// last is the last episode in a multi-episode file.
+	last int
+	// library is the file's library when it is not "lib".
+	library string
+	// missing marks a file row Silo keeps for a file it no longer finds, or
+	// one it did not match to an episode.
+	missing bool
+	// root is the file's observed root when it is not the item's folder.
+	root string
+}
+
+func (v fakeVideo) lib() string {
+	if v.library != "" {
+		return v.library
+	}
+	return "lib"
+}
+
+// listingRows returns the administrator listing of the library in content ID
+// order, as listAdminCatalogItems does: hidden titles included, missing files
+// left out, and a multi-episode file under its first episode.
+func (f *fakeSilo) listingRows() []map[string]any {
+	version := func(v fakeVideo) any {
+		return map[string]any{"file_id": v.id, "library_id": v.lib(), "file_path": v.path}
+	}
+	rows := []map[string]any{}
+	for _, item := range f.items {
+		if item.unlisted {
+			continue
+		}
+		own := []any{}
+		episodes := map[string][]any{}
+		for _, v := range item.videos {
+			if v.missing {
+				continue
+			}
+			if item.kind == "movie" {
+				own = append(own, version(v))
+				continue
+			}
+			id := fmt.Sprintf("%s:s%de%d", item.id, v.season, v.episode)
+			if episodes[id] == nil {
+				rows = append(rows, map[string]any{"content_id": id, "type": "episode", "title": "Episode", "series_id": item.id, "season_number": v.season, "episode_number": v.episode})
+			}
+			episodes[id] = append(episodes[id], version(v))
+		}
+		for _, row := range rows {
+			if v := episodes[row["content_id"].(string)]; v != nil {
+				row["versions"] = v
+			}
+		}
+		rows = append(rows, map[string]any{"content_id": item.id, "type": item.kind, "title": item.title, "versions": own})
+	}
+	slices.SortFunc(rows, func(a, b map[string]any) int {
+		return strings.Compare(a["content_id"].(string), b["content_id"].(string))
+	})
+	return rows
+}
+
+// serveListing answers one page. Its cursor is the last content ID, so a page
+// reads the catalog as it is then.
+func (f *fakeSilo) serveListing(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	if q.Get("include_file_paths") != "true" || q.Get("library_id") != "lib" || q.Get("limit") != "200" {
+		f.t.Errorf("listing query %v", q)
+	}
+	page := 0
+	after, number, _ := strings.Cut(q.Get("cursor"), "|")
+	fmt.Sscan(number, &page)
+	if f.beforePage != nil {
+		if status := f.beforePage(page); status != 0 {
+			w.WriteHeader(status)
+			return
+		}
+	}
+	rows := f.listingRows()
+	rows = slices.DeleteFunc(rows, func(row map[string]any) bool { return row["content_id"].(string) <= after })
+	info := map[string]any{"has_more": false}
+	if f.pageSize > 0 && len(rows) > f.pageSize {
+		rows = rows[:f.pageSize]
+		info = map[string]any{"has_more": true, "next_cursor": fmt.Sprintf("%s|%d", rows[len(rows)-1]["content_id"], page+1)}
+	}
+	json.NewEncoder(w).Encode(map[string]any{"items": rows, "page": info})
 }
 
 func newFakeSilo(t *testing.T, libType string) *fakeSilo {
@@ -140,7 +235,7 @@ func (f *fakeSilo) serve(w http.ResponseWriter, r *http.Request) {
 		defer f.served(path)
 	}
 	switch {
-	case f.failed != "" && path == f.failed:
+	case f.failed != "" && (path == f.failed || strings.HasSuffix(f.failed, "*") && strings.HasPrefix(path, strings.TrimSuffix(f.failed, "*"))):
 		w.WriteHeader(http.StatusInternalServerError)
 	case r.Method == http.MethodGet && path == "/profiles":
 		p := map[string]any{"id": "primary", "name": "Main", "is_primary": true, "excluded_tags": []string{}}
@@ -166,6 +261,14 @@ func (f *fakeSilo) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		w.WriteHeader(http.StatusAccepted)
 		send(map[string]string{"status": "accepted", "mode": "file", "library_id": body["library_id"]})
+	case path == "/admin/catalog/capabilities":
+		if f.noListing {
+			http.NotFound(w, r)
+			return
+		}
+		send(map[string]any{"state": "available", "item_file_paths": true})
+	case path == "/admin/catalog/items":
+		f.serveListing(w, r)
 	case path == "/catalog/themes/capabilities":
 		send(map[string]string{"state": "available"})
 	case path == "/libraries":
@@ -176,14 +279,18 @@ func (f *fakeSilo) serve(w http.ResponseWriter, r *http.Request) {
 	case path == "/catalog":
 		rows := []any{}
 		for _, item := range f.items {
-			rows = append(rows, map[string]any{"content_id": item.id, "type": item.kind, "title": item.title})
+			if !item.hidden {
+				rows = append(rows, map[string]any{"content_id": item.id, "type": item.kind, "title": item.title, "tvdb_id": item.tvdb})
+			}
 		}
 		send(map[string]any{"items": rows, "page": map[string]any{"has_more": false}})
 	case strings.HasPrefix(path, "/catalog/items/") && strings.HasSuffix(path, "/versions"):
 		item := f.item(strings.TrimSuffix(strings.TrimPrefix(path, "/catalog/items/"), "/versions"))
 		versions := []any{}
 		for _, v := range item.videos {
-			versions = append(versions, map[string]string{"file_id": v.id})
+			if !v.missing {
+				versions = append(versions, map[string]string{"file_id": v.id})
+			}
 		}
 		send(map[string]any{"items": versions})
 	case strings.HasPrefix(path, "/catalog/items/"):
@@ -207,15 +314,39 @@ func (f *fakeSilo) serve(w http.ResponseWriter, r *http.Request) {
 		item := f.item(strings.TrimSuffix(strings.TrimPrefix(path, "/admin/items/"), "/files"))
 		files := []any{}
 		for _, v := range item.videos {
-			files = append(files, map[string]string{"id": v.id, "library_id": "lib", "file_path": v.path, "observed_root_path": item.dir})
+			root := item.dir
+			if v.root != "" {
+				root = v.root
+			}
+			files = append(files, map[string]string{"id": v.id, "library_id": v.lib(), "file_path": v.path, "observed_root_path": root})
 		}
 		send(map[string]any{"items": files, "page": map[string]any{"has_more": false}})
 	case strings.HasPrefix(path, "/catalog/series/") && strings.HasSuffix(path, "/seasons"):
 		id := strings.TrimSuffix(strings.TrimPrefix(path, "/catalog/series/"), "/seasons")
-		send(map[string]any{"items": []any{map[string]any{"content_id": id + ":s1", "season_number": 1}}})
-	case strings.HasPrefix(path, "/catalog/series/") && strings.HasSuffix(path, "/seasons/1/episodes"):
-		item := f.item(strings.TrimSuffix(strings.TrimPrefix(path, "/catalog/series/"), "/seasons/1/episodes"))
-		send(map[string]any{"items": []any{map[string]any{"season_number": 1, "episode_number": 1, "files": []any{map[string]string{"file_id": item.videos[0].id}}}}})
+		numbers := []int{}
+		for _, v := range f.item(id).videos {
+			if !v.missing && !slices.Contains(numbers, v.season) {
+				numbers = append(numbers, v.season)
+			}
+		}
+		slices.Sort(numbers)
+		seasons := []any{}
+		for _, n := range numbers {
+			seasons = append(seasons, map[string]any{"content_id": fmt.Sprintf("%s:s%d", id, n), "season_number": n})
+		}
+		send(map[string]any{"items": seasons})
+	case strings.HasPrefix(path, "/catalog/series/") && strings.HasSuffix(path, "/episodes"):
+		id, number, _ := strings.Cut(strings.TrimSuffix(strings.TrimPrefix(path, "/catalog/series/"), "/episodes"), "/seasons/")
+		episodes := []any{}
+		for _, v := range f.item(id).videos {
+			if v.missing || fmt.Sprint(v.season) != number {
+				continue
+			}
+			for e := v.episode; e <= max(v.episode, v.last); e++ {
+				episodes = append(episodes, map[string]any{"season_number": v.season, "episode_number": e, "files": []any{map[string]string{"file_id": v.id}}})
+			}
+		}
+		send(map[string]any{"items": episodes})
 	default:
 		f.t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
 		http.NotFound(w, r)
