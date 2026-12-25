@@ -67,6 +67,9 @@ type fakeSilo struct {
 	noListing bool
 	// pageSize is the rows in a listing page; 0 means all.
 	pageSize int
+	// lastPage, if set, is the listing page after which Silo wrongly says
+	// that there are no more.
+	lastPage int
 	// beforePage, if set, runs with the lock held before each listing page,
 	// counted from 0, and may answer it with an HTTP error status.
 	beforePage func(page int) int
@@ -165,6 +168,10 @@ func (f *fakeSilo) serveListing(w http.ResponseWriter, r *http.Request) {
 	info := map[string]any{"has_more": false}
 	if f.pageSize > 0 && len(rows) > f.pageSize {
 		rows = rows[:f.pageSize]
+		if f.lastPage > 0 && page+1 >= f.lastPage {
+			json.NewEncoder(w).Encode(map[string]any{"items": rows, "page": info})
+			return
+		}
 		info = map[string]any{"has_more": true, "next_cursor": fmt.Sprintf("%s|%d", rows[len(rows)-1]["content_id"], page+1)}
 	}
 	json.NewEncoder(w).Encode(map[string]any{"items": rows, "page": info})

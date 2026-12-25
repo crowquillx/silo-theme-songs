@@ -25,9 +25,8 @@ type indexedPath struct {
 }
 
 // Index makes ItemFiles and FilesWithin look files up instead of scanning
-// them all. Call it once Files is complete, and do not change the item or path
-// of its elements afterwards. An inventory given another Files slice scans that
-// one until Reindex.
+// them all. Call it once Files is complete, and do not change its elements
+// afterwards. An inventory given another Files slice scans that one.
 func (inv *Inventory) Index() {
 	x := &fileIndex{files: inv.Files, byItem: map[string][]int{}, paths: make([]indexedPath, len(inv.Files))}
 	for i := range inv.Files {
@@ -37,13 +36,6 @@ func (inv *Inventory) Index() {
 	}
 	slices.SortFunc(x.paths, func(a, b indexedPath) int { return strings.Compare(a.path, b.path) })
 	inv.index = x
-}
-
-// Reindex indexes the files again if they are not the ones of the index.
-func (inv *Inventory) Reindex() {
-	if !inv.indexed() {
-		inv.Index()
-	}
 }
 
 // indexed reports whether the index was built from the current Files.

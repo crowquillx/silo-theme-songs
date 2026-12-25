@@ -2,7 +2,6 @@ package siloapi
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -50,7 +49,15 @@ func listingServer(t *testing.T, catalog string, pages ...string) *Client {
 
 var listedLibrary = Library{ID: "1", Type: "mixed", Paths: []string{"/media"}}
 
-func TestListedInventory(t *testing.T) {
+func listedFiles(c *Client) (Inventory, error) {
+	items, err := c.Catalog(context.Background(), listedLibrary)
+	if err != nil {
+		return Inventory{}, err
+	}
+	return c.ListFiles(context.Background(), listedLibrary, items)
+}
+
+func TestListFiles(t *testing.T) {
 	c := listingServer(t,
 		`{"content_id":"s1","type":"series","title":"A show","tvdb_id":"7"},{"content_id":"m1","type":"movie","title":"B movie"},{"content_id":"m9","type":"movie","title":"New"}`,
 		// An episode can come before its series, and on another page.
@@ -60,16 +67,15 @@ func TestListedInventory(t *testing.T) {
 		`{"content_id":"m1","type":"movie","versions":[{"file_id":"5","library_id":"1","file_path":"/media/B/b.mkv"}]},
 		{"content_id":"m2","type":"movie","title":"Hidden","versions":[{"file_id":"6","library_id":"1","file_path":"/media/C/c.mkv"}]},
 		{"content_id":"s1","type":"series","title":"Stored title","versions":[]}`)
-	var progress [][2]int
-	inv, err := c.ListedInventory(context.Background(), listedLibrary, func(done, total int) { progress = append(progress, [2]int{done, total}) })
+	inv, err := listedFiles(c)
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := newInventory(listedLibrary)
 	want.Items = []Item{{ID: "s1", Type: "series", Title: "A show", TVDB: "7"}, {ID: "m1", Type: "movie", Title: "B movie"}, {ID: "m9", Type: "movie", Title: "New"}}
 	want.Files = []Membership{
-		{File: File{ID: "9", LibraryID: "1", Path: "/media/A/Specials/e4.mkv", ObservedRoot: "/media/A/Specials"}, ItemID: "s1", Kind: "series", Season: 0, Episode: 4},
 		{File: File{ID: "10", LibraryID: "1", Path: "/media/A/Season 02/e1.mkv", ObservedRoot: "/media/A/Season 02"}, ItemID: "s1", Kind: "series", Season: 2, Episode: 1},
+		{File: File{ID: "9", LibraryID: "1", Path: "/media/A/Specials/e4.mkv", ObservedRoot: "/media/A/Specials"}, ItemID: "s1", Kind: "series", Season: 0, Episode: 4},
 		{File: File{ID: "5", LibraryID: "1", Path: "/media/B/b.mkv", ObservedRoot: "/media/B"}, ItemID: "m1", Kind: "movie", Season: -1},
 	}
 	want.Seasons["s1"] = []Season{{Number: 0}, {Number: 2}}
@@ -77,12 +83,9 @@ func TestListedInventory(t *testing.T) {
 	if !reflect.DeepEqual(inv, want) {
 		t.Fatalf("got  %+v\nwant %+v", inv, want)
 	}
-	if !reflect.DeepEqual(progress, [][2]int{{0, 3}, {2, 3}}) {
-		t.Fatalf("progress %v", progress)
-	}
 }
 
-func TestListedInventoryRefusesDoubtfulItems(t *testing.T) {
+func TestListFilesDoubtfulItems(t *testing.T) {
 	c := listingServer(t,
 		`{"content_id":"a","type":"movie"},{"content_id":"b","type":"movie"},{"content_id":"c","type":"movie"},{"content_id":"d","type":"series"},{"content_id":"e","type":"movie"},{"content_id":"f","type":"movie"}`,
 		`{"content_id":"a","type":"movie","versions":[{"file_id":"1","library_id":"1","file_path":"/media/A/a.mkv"}]},
@@ -91,21 +94,18 @@ func TestListedInventoryRefusesDoubtfulItems(t *testing.T) {
 		{"content_id":"d0","type":"episode","series_id":"d","season_number":1,"versions":[]},
 		{"content_id":"e","type":"movie","versions":[{"file_id":"2","library_id":"1"}]},
 		{"content_id":"f","type":"movie","versions":[{"file_id":"3","library_id":"1","file_path":"/media/F/f.mkv"}]}`)
-	inv, err := c.ListedInventory(context.Background(), listedLibrary, nil)
+	inv, err := listedFiles(c)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, id := range []string{"a", "b", "c", "d", "e"} {
-		if inv.Refusals[id] == "" {
-			t.Errorf("%s has no refusal", id)
+	for _, item := range inv.Items {
+		if digest := inv.Digest(item); (digest == "") != (item.ID != "f") {
+			t.Errorf("%s has digest %q", item.ID, digest)
 		}
-	}
-	if inv.Refusals["f"] != "" || len(inv.Files) != 2 {
-		t.Errorf("inventory %+v", inv)
 	}
 }
 
-func TestListedInventoryFailures(t *testing.T) {
+func TestListFilesFailures(t *testing.T) {
 	movie := `{"content_id":"a","type":"movie"}`
 	for name, tc := range map[string]struct {
 		catalog string
@@ -116,10 +116,68 @@ func TestListedInventoryFailures(t *testing.T) {
 		"repeated item":     {movie, []string{movie, movie}, "out of order"},
 		"duplicate catalog": {movie + "," + movie, []string{movie}, "duplicate"},
 	} {
-		c := listingServer(t, tc.catalog, tc.pages...)
-		_, err := c.ListedInventory(context.Background(), listedLibrary, nil)
+		_, err := listedFiles(listingServer(t, tc.catalog, tc.pages...))
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// Everything a listing shows about an item counts, and nothing else does.
+func TestDigest(t *testing.T) {
+	build := func(change func(*Inventory)) string {
+		inv := newInventory(listedLibrary)
+		inv.Items = []Item{{ID: "a", Type: "series", Title: "A", Year: 2000, TMDB: "1", TVDB: "2", IMDB: "3"}}
+		inv.Files = []Membership{
+			{File: File{ID: "1", LibraryID: "1", Path: "/media/A/S1/e1.mkv", ObservedRoot: "/media/A"}, ItemID: "a", Kind: "series", Season: 1, Episode: 1},
+			{File: File{ID: "2", LibraryID: "1", Path: "/media/A/S1/e2.mkv", ObservedRoot: "/media/A"}, ItemID: "a", Kind: "series", Season: 1, Episode: 2},
+			{File: File{ID: "9", LibraryID: "1", Path: "/media/B/b.mkv", ObservedRoot: "/media/B"}, ItemID: "b", Kind: "movie", Season: -1},
+		}
+		if change != nil {
+			change(&inv)
+		}
+		inv.Index()
+		return inv.Digest(inv.Items[0])
+	}
+	base := build(nil)
+	for name, change := range map[string]func(*Inventory){
+		"order":         func(i *Inventory) { i.Files[0], i.Files[1] = i.Files[1], i.Files[0] },
+		"season ID":     func(i *Inventory) { i.Files[0].SeasonID = "s" },
+		"folder":        func(i *Inventory) { i.Files[0].ObservedRoot = "/media/A/S1" },
+		"other item":    func(i *Inventory) { i.Files[2].ID = "10" },
+		"themes":        func(i *Inventory) { i.Items[0].Themes = &Themes{} },
+		"file versions": func(i *Inventory) { i.Items[0].Versions = []Version{{FileID: "1"}} },
+	} {
+		if got := build(change); got != base {
+			t.Errorf("%s changes the digest", name)
+		}
+	}
+	for name, change := range map[string]func(*Inventory){
+		"title":         func(i *Inventory) { i.Items[0].Title = "B" },
+		"year":          func(i *Inventory) { i.Items[0].Year++ },
+		"tmdb":          func(i *Inventory) { i.Items[0].TMDB = "" },
+		"tvdb":          func(i *Inventory) { i.Items[0].TVDB = "" },
+		"imdb":          func(i *Inventory) { i.Items[0].IMDB = "" },
+		"path":          func(i *Inventory) { i.Files[0].Path = "/media/A/S1/e9.mkv" },
+		"file ID":       func(i *Inventory) { i.Files[0].ID = "7" },
+		"season":        func(i *Inventory) { i.Files[0].Season = 2 },
+		"episode":       func(i *Inventory) { i.Files[0].Episode = 3 },
+		"file gone":     func(i *Inventory) { i.Files = i.Files[1:] },
+		"library paths": func(i *Inventory) { i.Library.Paths = []string{"/media", "/more"} },
+	} {
+		if got := build(change); got == base || got == "" {
+			t.Errorf("%s: digest %q", name, got)
+		}
+	}
+	for name, change := range map[string]func(*Inventory){
+		"refused":            func(i *Inventory) { i.Refusals["a"] = "x" },
+		"no observed root":   func(i *Inventory) { i.Files[0].ObservedRoot = "" },
+		"root elsewhere":     func(i *Inventory) { i.Files[0].ObservedRoot = "/media/B" },
+		"root is library":    func(i *Inventory) { i.Files[0].ObservedRoot = "/media" },
+		"outside of library": func(i *Inventory) { i.Files[0].Path, i.Files[0].ObservedRoot = "/x/A/e.mkv", "/x/A" },
+	} {
+		if got := build(change); got != "" {
+			t.Errorf("%s: digest %q", name, got)
 		}
 	}
 }
@@ -157,85 +215,5 @@ func TestCanList(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 		}
 		s.Close()
-	}
-}
-
-// Failing reads of single items end the library only when Silo fails otherwise
-// too, or when there are very many.
-func TestReadListedGivesUp(t *testing.T) {
-	for name, tc := range map[string]struct {
-		item, other int // what they answer
-		reads       int
-		down        bool
-	}{
-		"items refused":       {http.StatusForbidden, http.StatusOK, maxBroken, false},
-		"items gone":          {http.StatusNotFound, http.StatusOK, maxBroken, false},
-		"everything refused":  {http.StatusForbidden, http.StatusForbidden, maxUnreadInRow, true},
-		"everything notfound": {http.StatusNotFound, http.StatusNotFound, maxUnreadInRow, true},
-		"rate limit":          {http.StatusTooManyRequests, http.StatusOK, 1, true},
-	} {
-		probes := 0
-		c := itemServer(t, 0, func(w http.ResponseWriter, r *http.Request) bool {
-			if r.URL.Path == "/api/v2/libraries" {
-				probes++
-				w.WriteHeader(tc.other)
-				fmt.Fprint(w, `{"items":[]}`)
-				return true
-			}
-			w.WriteHeader(tc.item)
-			return true
-		})
-		c.http = http.DefaultClient // without the wait between requests
-		inv := newInventory(listedLibrary)
-		read := c.ReadListed(context.Background(), &inv)
-		reads := 0
-		var err error
-		for ; err == nil && reads < 2*maxBroken; reads++ {
-			err = read(Item{ID: fmt.Sprint("m", reads)})
-		}
-		if err == nil || reads != tc.reads || probes != tc.reads/maxUnreadInRow || errors.Is(err, ErrSiloDown) != tc.down {
-			t.Errorf("%s: %d reads, %d probes, %v", name, reads, probes, err)
-		}
-	}
-}
-
-// A full read keeps files in place when they are the same, and otherwise
-// leaves the slice it found as it was.
-func TestReplaceListedItem(t *testing.T) {
-	file := func(item, id, root string) Membership {
-		return Membership{File: File{ID: id, Path: "/media/" + id, ObservedRoot: root}, ItemID: item}
-	}
-	list := func() Inventory {
-		inv := newInventory(listedLibrary)
-		inv.Items = []Item{{ID: "a"}, {ID: "b"}}
-		inv.Files = []Membership{file("a", "1", ""), file("b", "2", ""), file("a", "3", "")}
-		inv.Listed = map[string]bool{"a": true, "b": true}
-		inv.Refusals["a"] = "doubtful"
-		return inv
-	}
-	full := newInventory(listedLibrary)
-	full.Items = []Item{{ID: "a", Title: "Full"}}
-	full.Files = []Membership{file("a", "1", "root"), file("a", "3", "root")}
-	inv := list()
-	before := inv.Files
-	inv.replace("a", full)
-	want := []Membership{file("a", "1", "root"), file("b", "2", ""), file("a", "3", "root")}
-	if !reflect.DeepEqual(inv.Files, want) || &before[0] != &inv.Files[0] || inv.Items[0].Title != "Full" || inv.Listed["a"] || !inv.Listed["b"] || inv.Refusals["a"] != "" {
-		t.Fatalf("same files: %+v", inv)
-	}
-	full.Files = []Membership{file("a", "3", "root"), file("a", "4", "root")}
-	inv = list()
-	before = inv.Files
-	inv.replace("a", full)
-	want = []Membership{file("b", "2", ""), file("a", "3", "root"), file("a", "4", "root")}
-	if !reflect.DeepEqual(inv.Files, want) || !reflect.DeepEqual(before, list().Files) {
-		t.Fatalf("other files: %+v, before %+v", inv.Files, before)
-	}
-	unread := newInventory(listedLibrary)
-	unread.Unread = []Unread{{ID: "a"}}
-	inv = list()
-	inv.replace("a", unread)
-	if len(inv.Items) != 1 || !reflect.DeepEqual(inv.Files, []Membership{file("b", "2", "")}) || len(inv.Unread) != 1 {
-		t.Fatalf("unread: %+v", inv)
 	}
 }

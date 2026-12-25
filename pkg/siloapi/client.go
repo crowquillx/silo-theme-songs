@@ -87,8 +87,8 @@ type Inventory struct {
 	// are in none of the fields above. The resolver finds their videos on
 	// disk as unknown ones, so a folder they share is still refused.
 	Unread []Unread
-	// Listed holds the items known only from Silo's catalog listing. Nothing
-	// may be written for them; see ListedInventory.
+	// Listed holds the items known only from Silo's catalog listing; see
+	// ListFiles.
 	Listed map[string]bool
 
 	index *fileIndex // set by Index
@@ -262,10 +262,6 @@ const (
 	// maxUnreadInRow is how many items in a row may fail before a library
 	// read gives up, since then Silo itself is likely unavailable.
 	maxUnreadInRow = 10
-	// maxBroken is how many item reads ReadListed lets fail, with none that
-	// works in between, while Silo answers otherwise. Each can take a minute
-	// or more.
-	maxBroken = 100
 )
 
 // RequestError is a failed read of one Silo API endpoint.
@@ -276,8 +272,7 @@ type RequestError struct {
 	// have: a timeout, a broken connection or an HTTP 5xx answer. Rate limits
 	// are not included, as they concern every request.
 	Transient bool
-	// Status is the HTTP status of the answer, 0 without one. It is also 429
-	// for a request held back because of an earlier rate limit.
+	// Status is the HTTP status Silo refused the read with, or 0.
 	Status int
 	Err    error
 }
@@ -330,7 +325,7 @@ func (c *Client) attempt(ctx context.Context, u *url.URL, profile string, out an
 			return c.timedOut(), true
 		}
 		if errors.Is(e, ratelimit.ErrDeferred) {
-			return &RequestError{Status: http.StatusTooManyRequests, Err: errors.New("Silo read rate limit exceeds remaining request budget; retry later")}, false
+			return &RequestError{Err: errors.New("Silo read rate limit exceeds remaining request budget; retry later")}, false
 		}
 		return &RequestError{Transient: true, Err: errors.New("Silo request failed")}, true
 	}
@@ -372,25 +367,10 @@ func pagesUntil[T any](ctx context.Context, c *Client, path string, q url.Values
 	if q == nil {
 		q = url.Values{}
 	}
-	if paginated {
+	if paginated && !q.Has("limit") {
 		q.Set("limit", "100")
 	}
-	all, e := eachPage(ctx, c, path, q, paginated, func(items []T, total int, exact bool) (bool, error) {
-		result = append(result, items...)
-		return enough != nil && exact && enough(items, total), nil
-	})
-	if e != nil {
-		return nil, false, e
-	}
-	return result, all, nil
-}
-
-// eachPage reads a collection and passes on the items of each page, with the
-// collection's total and whether that is exact, until use returns true. all
-// reports whether it read every page. It changes q.
-func eachPage[T any](ctx context.Context, c *Client, path string, q url.Values, paginated bool, use func(items []T, total int, exact bool) (bool, error)) (all bool, err error) {
 	seen := map[string]bool{}
-	read := 0
 	for page := 0; page < 10000; page++ {
 		var data struct {
 			Items []T `json:"items"`
@@ -402,34 +382,31 @@ func eachPage[T any](ctx context.Context, c *Client, path string, q url.Values, 
 			Exact bool `json:"total_exact"`
 		}
 		if e := c.get(ctx, path, q, &data); e != nil {
-			return false, e
+			return nil, false, e
 		}
 		if data.Items == nil {
-			return false, errors.New("Silo collection is missing items")
+			return nil, false, errors.New("Silo collection is missing items")
 		}
-		if read += len(data.Items); read > 1000000 {
-			return false, errors.New("Silo inventory limit exceeded")
-		}
-		stop, e := use(data.Items, data.Total, data.Exact)
-		if e != nil {
-			return false, e
+		result = append(result, data.Items...)
+		if len(result) > 1000000 {
+			return nil, false, errors.New("Silo inventory limit exceeded")
 		}
 		if data.Page == nil || (!data.Page.More && data.Page.Next == "") {
-			return true, nil
+			return result, true, nil
 		}
 		if !paginated {
-			return false, errors.New("bounded Silo collection unexpectedly requires pagination")
+			return nil, false, errors.New("bounded Silo collection unexpectedly requires pagination")
 		}
 		if !data.Page.More || data.Page.Next == "" || seen[data.Page.Next] || len(data.Items) == 0 {
-			return false, errors.New("incomplete or repeated Silo pagination")
+			return nil, false, errors.New("incomplete or repeated Silo pagination")
 		}
-		if stop {
-			return false, nil
+		if enough != nil && data.Exact && enough(data.Items, data.Total) {
+			return result, false, nil
 		}
 		seen[data.Page.Next] = true
 		q.Set("cursor", data.Page.Next)
 	}
-	return false, errors.New("Silo pagination limit exceeded")
+	return nil, false, errors.New("Silo pagination limit exceeded")
 }
 func (c *Client) Libraries(ctx context.Context) ([]Library, error) {
 	return pages[Library](ctx, c, "/libraries", nil, false)
@@ -512,30 +489,57 @@ func (c *Client) Inventory(ctx context.Context, lib Library) (Inventory, error) 
 // InventoryProgress reads a library and reports each item read. Items that
 // fail for a transient reason are listed as unread.
 func (c *Client) InventoryProgress(ctx context.Context, lib Library, progress func(done, total int)) (Inventory, error) {
-	inv := newInventory(lib)
+	items, e := c.Catalog(ctx, lib)
+	if e != nil {
+		return newInventory(lib), e
+	}
+	return c.ReadItems(ctx, items, newInventory(lib), nil, progress)
+}
+
+// Catalog lists the movies and series of a library in title order.
+func (c *Client) Catalog(ctx context.Context, lib Library) ([]Item, error) {
 	if !Eligible(lib) {
-		return inv, errors.New("unsupported library kind")
+		return nil, errors.New("unsupported library kind")
 	}
 	rows, e := pages[Item](ctx, c, "/catalog", url.Values{"library_id": {lib.ID}, "sort": {"title"}}, true)
 	if e != nil {
-		return inv, e
+		return nil, e
 	}
 	seen := map[string]bool{}
-	read := c.itemReader(ctx, &inv)
-	for i, row := range rows {
-		if progress != nil {
-			progress(i, len(rows))
-		}
+	var items []Item
+	for _, row := range rows {
 		if row.Type != "movie" && row.Type != "series" {
 			continue
 		}
 		if seen[row.ID] {
-			return inv, errors.New("duplicate catalog item")
+			return nil, errors.New("duplicate catalog item")
 		}
 		seen[row.ID] = true
-		if e := read(row.ID, row.Title); e != nil {
+		items = append(items, row)
+	}
+	return items, nil
+}
+
+// ReadItems reads each of items, except those keep reports, which it takes from
+// listed. After a failed read it reads the next item too, so that the failures
+// in a row that end the library mean the same as when every item is read.
+func (c *Client) ReadItems(ctx context.Context, items []Item, listed Inventory, keep func(id string) bool, progress func(done, total int)) (Inventory, error) {
+	inv := newInventory(listed.Library)
+	read := c.itemReader(ctx, &inv)
+	failed := false
+	for i, item := range items {
+		if progress != nil {
+			progress(i, len(items))
+		}
+		if keep != nil && keep(item.ID) && !failed {
+			inv.take(listed, item)
+			continue
+		}
+		unread := len(inv.Unread)
+		if e := read(item.ID, item.Title); e != nil {
 			return inv, e
 		}
+		failed = len(inv.Unread) > unread
 	}
 	return inv, nil
 }
@@ -583,22 +587,19 @@ func itemIDs(rows []Item) []string {
 }
 
 // InventoryItems reads the listed items of a library and reports each item
-// read. Items that fail are listed as unread, as ReadListed does: one that fails
-// every time is new to each run, so it must not end them all.
+// read. Unknown IDs fail the read; items that fail for a transient reason are
+// listed as unread.
 func (c *Client) InventoryItems(ctx context.Context, lib Library, ids []string, progress func(done, total int)) (Inventory, error) {
 	inv := newInventory(lib)
 	if !Eligible(lib) {
 		return inv, errors.New("unsupported library kind")
 	}
-	for _, id := range ids {
-		inv.Items = append(inv.Items, Item{ID: id})
-	}
-	read := c.ReadListed(ctx, &inv)
+	read := c.itemReader(ctx, &inv)
 	for i, id := range ids {
 		if progress != nil {
 			progress(i, len(ids))
 		}
-		if e := read(Item{ID: id}); e != nil {
+		if e := read(id, ""); e != nil {
 			return inv, e
 		}
 	}

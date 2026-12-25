@@ -3,10 +3,12 @@ package pluginapp
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -181,13 +183,14 @@ func (p animeTitled) Select(ctx context.Context, t Target) ([]Candidate, error) 
 }
 
 // run returns everything a run leaves behind, without the library's location:
-// the report, the files and the known items. It also returns the questions
+// the report, the files and the saved state. It also returns the questions
 // asked of the sources.
 func (w *world) run(t *testing.T, mode string) (string, []string) {
 	t.Helper()
 	w.general.asked, w.anime.asked = nil, nil
 	r := w.server.Execute(context.Background(), mode, nil)
 	r.At = time.Time{}
+	slices.Sort(r.Errors) // skipping items checks the saved themes first
 	var files []string
 	if err := filepath.WalkDir(w.silo.root, func(path string, _ fs.DirEntry, err error) error {
 		files = append(files, path)
@@ -195,16 +198,94 @@ func (w *world) run(t *testing.T, mode string) (string, []string) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	saved, err := readSchedule(w.cfg.StateDir)
+	out, err := json.MarshalIndent([]any{r, files, w.state(t)}, "", " ")
 	if err != nil {
 		t.Fatal(err)
 	}
-	slices.Sort(saved.Known["lib"])
-	out, err := json.MarshalIndent([]any{r, files, saved.Known}, "", " ")
-	if err != nil {
-		t.Fatal(err)
-	}
+	// Hashes depend on the location too, so number them.
+	hashes := map[string]string{}
+	out = savedHash.ReplaceAllFunc(out, func(hash []byte) []byte {
+		if hashes[string(hash)] == "" {
+			hashes[string(hash)] = fmt.Sprint("hash ", len(hashes))
+		}
+		return []byte(hashes[string(hash)])
+	})
 	return strings.ReplaceAll(string(out), w.silo.root, "LIBRARY"), append(w.general.asked, w.anime.asked...)
+}
+
+var (
+	savedTime = regexp.MustCompile(`"\d{4}-\d\d-\d\dT[^"]*Z"`)
+	savedHash = regexp.MustCompile(`\b[0-9a-f]{64}\b`)
+)
+
+// state returns what the server saved, without times, the settings' hash and
+// the items that need no full read.
+func (w *world) state(t *testing.T) map[string]any {
+	t.Helper()
+	state := map[string]any{}
+	for path, v := range w.stateFiles(t) {
+		if path == "stamps.json" {
+			continue // file times and inodes
+		}
+		if path == scheduleFile {
+			delete(v.(map[string]any), "reads")
+			delete(v.(map[string]any), "settings") // depends on the address
+		}
+		state[path] = v
+	}
+	data, err := json.Marshal(state)
+	if err == nil {
+		err = json.Unmarshal(savedTime.ReplaceAll(data, []byte(`"TIME"`)), &state)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return state
+}
+
+func (w *world) stateFiles(t *testing.T) map[string]any {
+	t.Helper()
+	files := map[string]any{}
+	if err := filepath.WalkDir(w.cfg.StateDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || filepath.Ext(path) != ".json" {
+			return err
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		var v any
+		rel, _ := filepath.Rel(w.cfg.StateDir, path)
+		err = json.Unmarshal(data, &v)
+		files[rel] = v
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return files
+}
+
+// age makes the saved full reads older by a number of days.
+func (w *world) age(t *testing.T, days int) {
+	t.Helper()
+	saved, ok := w.stateFiles(t)[scheduleFile].(map[string]any)
+	if !ok {
+		return
+	}
+	libs, _ := saved["reads"].(map[string]any)
+	for _, items := range libs {
+		for _, v := range items.(map[string]any) {
+			read := v.(map[string]any)
+			read["r"] = int64(read["r"].(float64)) - int64(days)*24*60*60
+		}
+	}
+	data, err := json.Marshal(saved)
+	if err == nil {
+		err = os.WriteFile(filepath.Join(w.cfg.StateDir, scheduleFile), data, 0600)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
 }
 
 // requests counts the requests to paths with a prefix while do runs.
@@ -241,8 +322,8 @@ func sameRuns(t *testing.T, name, listed, full string) {
 	t.Errorf("%s: %d lines listed, %d full", name, len(a), len(b))
 }
 
-// Runs read through Silo's listing must report and do exactly what runs that
-// read every item do.
+// Runs that skip unchanged items must report, write and save exactly what runs
+// that read every item do.
 func TestListedRunsMatchFullRuns(t *testing.T) {
 	redownload := func(c *Config) { c.Redownload = ptr(true) }
 	for name, tc := range map[string]struct {
@@ -265,7 +346,6 @@ func TestListedRunsMatchFullRuns(t *testing.T) {
 		"unread files":       {failed: "/admin/items/m12/files"},
 		"unread, shared":     {failed: "/catalog/items/m17/versions"},
 		"listing refused":    {page: func(*fakeSilo, int) int { return http.StatusForbidden }},
-		"listing not found":  {page: func(*fakeSilo, int) int { return http.StatusNotFound }},
 		"listing fails late": {page: func(_ *fakeSilo, page int) int { return map[int]int{3: http.StatusInternalServerError}[page] }},
 		"file moves while listing": {page: func(f *fakeSilo, page int) int {
 			// m01's file is listed under m01 first and under m22 later.
@@ -291,11 +371,12 @@ func TestListedRunsMatchFullRuns(t *testing.T) {
 				listed.silo.beforePage = func(page int) int { return tc.page(listed.silo, page) }
 				for page := range 2 { // full reads see only the outcome
 					tc.page(full.silo, page)
+					tc.page(listed.silo, page)
 				}
 			}
 			listed.silo.failed, full.silo.failed = tc.failed, tc.failed
-			for i, mode := range []string{"preview", "sync", "sync"} {
-				if i == 2 && tc.change != nil {
+			for i, mode := range []string{"preview", "sync", "sync", "preview", "sync"} {
+				if i == 4 && tc.change != nil {
 					for _, w := range []*world{listed, full} {
 						tc.change(&w.cfg)
 						if err := w.server.ConfigureLocal(context.Background(), w.cfg); err != nil {
@@ -305,46 +386,226 @@ func TestListedRunsMatchFullRuns(t *testing.T) {
 				}
 				got, asked := listed.run(t, mode)
 				want, needed := full.run(t, mode)
-				sameRuns(t, name+" run "+string(rune('1'+i)), got, want)
-				// The listing can ask about an item that a full read refuses
-				// or cannot read, but it asks nothing twice.
-				for _, q := range needed {
-					if !slices.Contains(asked, q) {
-						t.Errorf("run %d did not ask about %s", i+1, q)
-					}
-				}
+				sameRuns(t, fmt.Sprintf("%s run %d", name, i+1), got, want)
 				slices.Sort(asked)
-				if n := len(asked); len(slices.Compact(asked)) != n || n > len(needed)+3 {
-					t.Errorf("run %d asked %d questions, a full run %d: %v", i+1, n, len(needed), asked)
+				slices.Sort(needed)
+				if asked, needed = slices.Compact(asked), slices.Compact(needed); !slices.Equal(asked, needed) {
+					t.Errorf("run %d asked %v, a full run %v", i+1, asked, needed)
 				}
 			}
 		})
 	}
 }
 
-// A run in which everything is settled reads no single item.
-func TestSettledItemsAreNotRead(t *testing.T) {
+// settledWorld is a server for movies that have a theme or have none.
+func settledWorld(t *testing.T, listing bool, movies int) *world {
+	t.Helper()
 	silo := newFakeSilo(t, "movies")
-	for _, title := range []string{"A", "B", "C", "D"} {
-		silo.addMovie("movie:"+title, title)
+	silo.noListing = !listing
+	silo.broken = map[string]int{}
+	for i := range movies {
+		silo.addMovie(fmt.Sprintf("movie:%03d", i), fmt.Sprintf("Movie %03d", i))
 	}
-	p := &titledProvider{fakeProvider: fakeProvider{staged: stagedAudio(t)}, answers: map[string]error{"D": &provider.Error{Code: provider.Absent, Op: "themerrdb"}}}
-	s, cfg := newTestServer(t, silo, p, nil)
-	if err := s.ConfigureLocal(context.Background(), cfg); err != nil {
+	w := &world{silo: silo, general: &titledProvider{fakeProvider: fakeProvider{staged: stagedAudio(t)}, answers: map[string]error{"Movie 001": &provider.Error{Code: provider.Absent, Op: "themerrdb"}}}, anime: &titledProvider{}}
+	w.server, w.cfg = newTestServer(t, silo, w.general, nil)
+	if err := w.server.ConfigureLocal(context.Background(), w.cfg); err != nil {
 		t.Fatal(err)
 	}
-	w := &world{silo: silo}
-	// Each download reads its item before it starts and before publishing.
-	if n := w.requests("/admin/items/", func() { s.Execute(context.Background(), "sync", nil) }); n != 6 {
-		t.Fatalf("first run read items %d times", n)
+	return w
+}
+
+func (w *world) sync() Report { return w.server.Execute(context.Background(), "sync", nil) }
+
+func TestUnchangedItemsAreNotRead(t *testing.T) {
+	w := settledWorld(t, true, 4)
+	reads := func(prefix string) (r Report, n int) {
+		n = w.requests(prefix, func() { r = w.sync() })
+		return r, n
 	}
-	var r Report
-	if n := w.requests("/", func() { r = s.Execute(context.Background(), "sync", nil) }); n != 8 || len(r.Rows) != 4 {
+	// Without a clean read to go by, a run does not ask for the listing.
+	if r, n := reads("/admin/catalog/"); n != 0 || r.Downloaded != 3 {
+		t.Fatalf("first run made %d listing requests: %+v", n, r)
+	}
+	if r, n := reads("/"); n != 8 || len(r.Rows) != 4 {
 		t.Fatalf("settled run made %d requests: %+v", n, r)
 	}
-	silo.addMovie("movie:E", "E")
-	if n := w.requests("/admin/items/", func() { r = s.Execute(context.Background(), "sync", nil) }); n != 2 || r.Downloaded != 1 {
+	w.silo.addMovie("movie:new", "New")
+	// One read finds the new movie, one is just before publishing.
+	if r, n := reads("/admin/items/"); n != 2 || r.Downloaded != 1 {
 		t.Fatalf("run with a new movie read items %d times: %+v", n, r)
+	}
+	// A run started from the page reads everything.
+	if n := w.requests("/admin/items/", func() { <-w.server.start("sync", nil, true).done }); n != 5 {
+		t.Fatalf("run from the page read items %d times", n)
+	}
+	w.cfg.MaxDownloads = 7
+	if err := w.server.ConfigureLocal(context.Background(), w.cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, n := reads("/admin/items/"); n != 5 {
+		t.Fatalf("run with other settings read items %d times", n)
+	}
+	if _, n := reads("/admin/items/"); n != 0 {
+		t.Fatalf("run after it read items %d times", n)
+	}
+}
+
+// Each item is read in full once in 30 days, about as many each day.
+func TestItemsAreReadMonthly(t *testing.T) {
+	const items, days = 3000, 90
+	start := time.Now()
+	perDay := map[int]int{}
+	for i := range items {
+		id := fmt.Sprint("item ", i)
+		c := clean{Read: start.Unix()}
+		var reads []int
+		for day := range days + 1 {
+			if now := start.Add(time.Duration(day) * 24 * time.Hour); c.due(id, now) {
+				c.Read = now.Unix()
+				perDay[day]++
+				reads = append(reads, day)
+			}
+		}
+		if len(reads) != days/30 || reads[1]-reads[0] != 30 {
+			t.Fatalf("%s read on days %v", id, reads)
+		}
+	}
+	for day := 1; day <= days; day++ {
+		if n := perDay[day]; n < items/30*6/10 || n > items/30*14/10 {
+			t.Errorf("%d of %d items due on day %d", n, items, day)
+		}
+	}
+	w := settledWorld(t, true, 10)
+	w.sync()
+	for days, want := range map[int]int{0: 0, 30: 10} {
+		w.age(t, days)
+		if n := w.requests("/admin/items/", func() { w.sync() }); n != want {
+			t.Errorf("%d of 10 items read after %d days", n, days)
+		}
+	}
+}
+
+// Silo's listing does not show an item's observed root, nor files that the
+// item lost. A full read finds both, at the latest after 30 days.
+func TestChangesNotListed(t *testing.T) {
+	w := settledWorld(t, true, 3)
+	w.sync()
+	w.silo.item("movie:002").videos[0].root = "/elsewhere"
+	if got := actions(w.sync()); got != "000 discovered, 001 source_unavailable, 002 discovered" {
+		t.Fatalf("next run: %s", got)
+	}
+	// Once the item needs a theme, it is read first.
+	files, err := filepath.Glob(filepath.Join(w.silo.root, "Movie 002", "theme-music", "*"))
+	if err != nil || len(files) == 0 {
+		t.Fatal(files, err)
+	}
+	for _, file := range files {
+		if err := os.Remove(file); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := actions(w.sync()); !strings.Contains(got, "002 refused") || strings.Contains(got, "downloaded") {
+		t.Fatalf("run without the theme: %s", got)
+	}
+	// A refused item is read by every run.
+	if n := w.requests("/admin/items/movie:002/", func() { w.sync() }); n != 1 {
+		t.Fatalf("refused item read %d times", n)
+	}
+	w.silo.item("movie:000").videos[0].root = "/elsewhere"
+	w.age(t, 30)
+	if got := actions(w.sync()); !strings.Contains(got, "000 refused") {
+		t.Fatalf("run a month later: %s", got)
+	}
+}
+
+// A listing that ends early says nothing about the items it lacks, so those
+// are read. Two items in one folder are refused whichever of them it lacks.
+func TestListingEndsEarly(t *testing.T) {
+	for _, settled := range []string{"", "a", "b"} {
+		var got [2]string
+		for i, listing := range []bool{true, false} {
+			w := settledWorld(t, listing, 3)
+			w.silo.pageSize, w.silo.lastPage = 1, 4 // the last item is missing
+			add := func(id string) {
+				w.silo.add("shared:"+id, "movie", "Shared "+id, fakeVideo{id: id, path: "Shared/" + id + ".mkv", season: -1, root: filepath.Join(w.silo.root, "Shared")})
+			}
+			if settled != "" {
+				add(settled)
+			}
+			w.sync()
+			for _, id := range []string{"a", "b"} {
+				if id != settled {
+					add(id)
+				}
+			}
+			got[i], _ = w.run(t, "sync")
+		}
+		sameRuns(t, "settled "+settled, got[0], got[1])
+		if n := strings.Count(got[0], "owner directory contains another catalog item"); n < 2 {
+			t.Errorf("settled %q: %d refusals", settled, n)
+		}
+	}
+}
+
+// A file that Silo lost and that is back on disk refuses its item, as after a
+// full read.
+func TestLostFileReturns(t *testing.T) {
+	w := settledWorld(t, true, 2)
+	item := w.silo.item("movie:000")
+	path := filepath.Join(item.dir, "old.mkv")
+	item.videos = append(item.videos, fakeVideo{id: "old", path: path, season: -1, missing: true})
+	w.sync()
+	if n := w.requests("/admin/items/", func() { w.sync() }); n != 0 {
+		t.Fatalf("read items %d times", n)
+	}
+	if err := os.WriteFile(path, []byte("video"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if got := actions(w.sync()); got != "000 refused, 001 source_unavailable" {
+		t.Fatal(got)
+	}
+}
+
+// Failed reads end a library after ten items in a row. Items between them
+// count as when every item is read, whether they are settled or not.
+func TestBrokenItems(t *testing.T) {
+	for name, tc := range map[string]struct {
+		broken func(i int) bool
+		ends   bool
+	}{
+		"apart":         {func(i int) bool { return i%2 == 0 }, false},
+		"nine in a row": {func(i int) bool { return i >= 5 && i < 14 }, false},
+		"ten in a row":  {func(i int) bool { return i >= 5 && i < 15 }, true},
+	} {
+		for _, status := range []int{http.StatusInternalServerError, http.StatusNotFound, http.StatusForbidden} {
+			var got [2]string
+			for i, listing := range []bool{true, false} {
+				w := settledWorld(t, listing, 0)
+				for i := range 24 {
+					if !tc.broken(i) {
+						w.silo.addMovie(fmt.Sprintf("movie:%03d", i), fmt.Sprintf("Movie %03d", i))
+						w.silo.write(fmt.Sprintf("Movie %03d/theme.mp3", i))
+					}
+				}
+				w.sync()
+				w.silo.items = nil
+				for i := range 24 {
+					id := fmt.Sprintf("movie:%03d", i)
+					w.silo.addMovie(id, fmt.Sprintf("Movie %03d", i))
+					if tc.broken(i) {
+						w.silo.broken[id] = status
+					}
+				}
+				w.silo.addMovie("movie:new", "New")
+				got[i], _ = w.run(t, "sync")
+			}
+			sameRuns(t, fmt.Sprint(name, " ", status), got[0], got[1])
+			// Silo refusing an item altogether is main's business too; only a
+			// passing failure is skipped.
+			if status == http.StatusInternalServerError && strings.Contains(got[0], `"action": "downloaded"`) == tc.ends {
+				t.Errorf("%s: %s", name, got[0])
+			}
+		}
 	}
 }
 
@@ -360,16 +621,12 @@ func TestQualityLimitReadsEveryItem(t *testing.T) {
 		"account":        {func(f *fakeSilo) { f.accountQuality = "1080p" }, 0},
 		"account hidden": {func(f *fakeSilo) { f.failed, f.failStatus = "/admin/users/*", http.StatusForbidden }, 0},
 	} {
-		silo := newFakeSilo(t, "movies")
-		silo.addMovie("movie:1", "One")
-		tc.limit(silo)
-		s, cfg := newTestServer(t, silo, &fakeProvider{staged: stagedAudio(t)}, nil)
-		if err := s.ConfigureLocal(context.Background(), cfg); err != nil {
-			t.Fatal(err)
-		}
-		w := &world{silo: silo}
+		w := settledWorld(t, true, 1)
+		w.sync()
+		tc.limit(w.silo)
 		var r Report
-		if n := w.requests("/admin/catalog/items", func() { r = s.Execute(context.Background(), "sync", nil) }); n != tc.listed || r.Downloaded != 1 {
+		n := w.requests("/admin/catalog/items", func() { r = w.sync() })
+		if n != tc.listed || len(r.Rows) != 1 || r.Rows[0].Action != "discovered" {
 			t.Errorf("%s: %d listing requests, %+v", name, n, r)
 		}
 	}
@@ -377,7 +634,7 @@ func TestQualityLimitReadsEveryItem(t *testing.T) {
 
 // eventProvider runs event during the first download.
 type eventProvider struct {
-	fakeProvider
+	Provider
 	event func()
 }
 
@@ -386,35 +643,7 @@ func (p *eventProvider) Fetch(ctx context.Context, c Candidate) (*provider.Stage
 		p.event()
 		p.event = nil
 	}
-	return p.fakeProvider.Fetch(ctx, c)
-}
-
-// eventRun runs a download of n movies during whose first download event
-// happens. It returns the server for another run.
-func eventRun(t *testing.T, listing bool, n int, event func(*fakeSilo)) (*Server, *fakeSilo, Report, schedule) {
-	t.Helper()
-	silo := newFakeSilo(t, "movies")
-	silo.noListing = !listing
-	for i := range n {
-		id := string(rune('a' + i))
-		silo.addMovie("movie:"+id, "Movie "+id)
-	}
-	p := &eventProvider{fakeProvider: fakeProvider{staged: stagedAudio(t)}}
-	p.event = func() {
-		silo.mu.Lock()
-		defer silo.mu.Unlock()
-		event(silo)
-	}
-	s, cfg := newTestServer(t, silo, p, nil)
-	if err := s.ConfigureLocal(context.Background(), cfg); err != nil {
-		t.Fatal(err)
-	}
-	r := s.Execute(context.Background(), "sync", nil)
-	saved, err := readSchedule(cfg.StateDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return s, silo, r, saved
+	return p.Provider.Fetch(ctx, c)
 }
 
 // actions lists what a run did, by item.
@@ -427,8 +656,8 @@ func actions(r Report) string {
 	return strings.Join(out, ", ")
 }
 
-// A long download gives the library time to change. What changes costs only
-// the items it concerns, and the next run sees them as they are then.
+// A long download gives the library time to change. The rest of the run must
+// do what it does when every item is read.
 func TestLibraryChangesDuringDownload(t *testing.T) {
 	move := func(from, to string) func(*fakeSilo) {
 		return func(f *fakeSilo) {
@@ -438,207 +667,74 @@ func TestLibraryChangesDuringDownload(t *testing.T) {
 			a.videos = nil
 		}
 	}
-	for name, tc := range map[string]struct {
-		event func(*fakeSilo)
-		// listed and full are what runs with and without the listing do.
-		listed, full string
-		known        string
-		next         string
-	}{
-		"item deleted": {
-			event:  func(f *fakeSilo) { f.remove("movie:b") },
-			listed: "a downloaded, b read_failed, c downloaded, d downloaded",
-			full:   "a downloaded, b refused, c downloaded, d downloaded",
-			known:  "a c d",
-			next:   "a discovered, c discovered, d discovered",
+	for name, event := range map[string]func(*fakeSilo){
+		"item deleted":                     func(f *fakeSilo) { f.remove("movie:c") },
+		"settled item deleted":             func(f *fakeSilo) { f.remove("movie:000") },
+		"file moved from the item":         move("b", "c"),
+		"file moved between new items":     move("d", "c"),
+		"file moved from a settled item":   move("000", "c"),
+		"file moved to a settled item":     move("c", "000"),
+		"file moved between settled items": move("000", "002"),
+		"item added": func(f *fakeSilo) {
+			f.add("movie:e", "movie", "Movie e", fakeVideo{id: "e", path: "Movie e/a.mkv", season: -1})
 		},
-		// The new owner of a moved file waits for the next run: until then the
-		// file counts as the other item's too.
-		"file moved from the item being downloaded": {
-			event:  move("a", "b"),
-			listed: "a refused, b refused, c downloaded, d downloaded",
-			full:   "a refused, b downloaded, c downloaded, d downloaded",
-			known:  "a b c d",
-			next:   "a refused, b downloaded, b downloaded, c discovered, d discovered",
+		"item added to another's folder": func(f *fakeSilo) {
+			f.add("movie:e", "movie", "Movie e", fakeVideo{id: "e", path: "Movie c/b.mkv", season: -1, root: filepath.Join(f.root, "Movie c")})
 		},
-		"file moved between items not yet read": {
-			event:  move("d", "c"),
-			listed: "a downloaded, b downloaded, c refused, d refused",
-			full:   "a downloaded, b downloaded, c downloaded, d refused",
-			known:  "a b c d",
-			next:   "a discovered, b discovered, c downloaded, c downloaded, d refused",
-		},
-		"item added": {
-			event: func(f *fakeSilo) {
-				f.add("movie:e", "movie", "Movie e", fakeVideo{id: "e", path: "Movie e/a.mkv", season: -1})
-			},
-			listed: "a downloaded, b downloaded, c downloaded, d downloaded",
-			full:   "a downloaded, b downloaded, c downloaded, d downloaded",
-			known:  "a b c d",
-			next:   "a discovered, b discovered, c discovered, d discovered, e downloaded",
-		},
-		"item added to another's folder": {
-			event: func(f *fakeSilo) {
-				f.add("movie:e", "movie", "Movie e", fakeVideo{id: "e", path: "Movie c/b.mkv", season: -1, root: filepath.Join(f.root, "Movie c")})
-			},
-			listed: "a downloaded, b downloaded, c refused, d downloaded",
-			full:   "a downloaded, b downloaded, c refused, d downloaded",
-			known:  "a b c d",
-			next:   "a discovered, b discovered, c refused, d discovered, e refused",
-		},
+		"Silo down":       func(f *fakeSilo) { f.failed = "/*" },
+		"Silo rate limit": func(f *fakeSilo) { f.failed, f.failStatus = "/*", http.StatusTooManyRequests },
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			_, _, full, _ := eventRun(t, false, 4, tc.event)
-			if got := actions(full); got != tc.full {
-				t.Errorf("without the listing: %s", got)
-			}
-			s, _, r, saved := eventRun(t, true, 4, tc.event)
-			if got := actions(r); got != tc.listed {
-				t.Errorf("with the listing: %s, errors %v", got, r.Errors)
-			}
-			slices.Sort(saved.Known["lib"])
-			if got := strings.ReplaceAll(strings.Join(saved.Known["lib"], " "), "movie:", ""); got != tc.known || saved.LastFullRun.IsZero() {
-				t.Errorf("known items %s, last full run %v", got, saved.LastFullRun)
-			}
-			if r.Partial != strings.Contains(tc.listed, "read_failed") {
-				t.Errorf("partial %v, errors %v", r.Partial, r.Errors)
-			}
-			if got := actions(s.Execute(context.Background(), "sync", nil)); got != tc.next {
-				t.Errorf("next run: %s", got)
-			}
-		})
-	}
-}
-
-// When Silo stops answering or limits requests during a download, the run
-// gives up on the library, says what it did and does not count as the day's.
-func TestSiloFailsDuringDownload(t *testing.T) {
-	for name, tc := range map[string]struct {
-		status, unread int
-		reason         string
-	}{
-		"rate limit": {http.StatusTooManyRequests, 0, "rate limit"},
-		"down":       {http.StatusInternalServerError, 10, "10 item reads failed"},
-		"refused":    {http.StatusForbidden, 10, "10 item reads failed"},
-		"proxy":      {http.StatusNotFound, 10, "10 item reads failed"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			s, silo, r, saved := eventRun(t, true, 15, func(f *fakeSilo) {
-				f.write("Movie o/theme.mp3")
-				f.remove("movie:b")
-				f.failed, f.failStatus = "/*", tc.status
-			})
-			unread, reason := 0, ""
-			for _, row := range r.Rows {
-				if row.Action == "read_failed" {
-					unread++
-				} else if row.Item == "Library" {
-					reason = row.Reason
+			var runs [2][2]string
+			for i, listing := range []bool{true, false} {
+				w := settledWorld(t, listing, 3)
+				p := &eventProvider{Provider: w.general}
+				w.server, w.cfg = newTestServer(t, w.silo, p, nil)
+				if err := w.server.ConfigureLocal(context.Background(), w.cfg); err != nil {
+					t.Fatal(err)
 				}
+				w.sync()
+				for _, id := range []string{"b", "c", "d"} {
+					w.silo.addMovie("movie:"+id, "Movie "+id)
+				}
+				p.event = func() {
+					w.silo.mu.Lock()
+					defer w.silo.mu.Unlock()
+					event(w.silo)
+				}
+				runs[i][0], _ = w.run(t, "sync")
+				if p.event != nil {
+					t.Fatal("nothing downloaded")
+				}
+				if w.silo.failStatus == http.StatusTooManyRequests {
+					continue // the client waits for the hour Silo asked for
+				}
+				w.silo.mu.Lock()
+				w.silo.failed = ""
+				w.silo.mu.Unlock()
+				runs[i][1], _ = w.run(t, "sync")
 			}
-			if !strings.Contains(reason, tc.reason) || unread != tc.unread || r.Downloaded != 0 || len(r.Rows) != 2+unread ||
-				!r.Partial || !strings.Contains(strings.Join(r.Errors, "\n"), "rest of its items were not checked") {
-				t.Fatalf("report %+v", r)
-			}
-			if !saved.LastFullRun.IsZero() || saved.Known["lib"] != nil {
-				t.Fatalf("recorded as a full run: %+v", saved)
-			}
-			if tc.status == http.StatusTooManyRequests {
-				return // the client waits for the hour Silo asked for
-			}
-			silo.mu.Lock()
-			silo.failed = ""
-			silo.mu.Unlock()
-			if r = s.Execute(context.Background(), "sync", nil); r.Downloaded != 13 || r.Partial {
-				t.Fatalf("next run %+v", r)
-			}
+			sameRuns(t, name, runs[0][0], runs[1][0])
+			sameRuns(t, name+", next run", runs[0][1], runs[1][1])
 		})
-	}
-}
-
-// Items that are settled are not read, so broken items far apart look like
-// failures in a row. They cost only themselves while Silo answers otherwise.
-func TestBrokenItemsApart(t *testing.T) {
-	silo := newFakeSilo(t, "movies")
-	silo.broken = map[string]int{}
-	for i := range 11 {
-		id := string(rune('a' + i))
-		silo.addMovie("broken:"+id, id+" broken")
-		silo.broken["broken:"+id] = http.StatusInternalServerError
-		silo.addMovie("movie:"+id, id+" movie")
-		silo.write(id + " movie/theme.mp3")
-	}
-	silo.addMovie("movie:new", "new")
-	s, cfg := newTestServer(t, silo, &fakeProvider{staged: stagedAudio(t)}, nil)
-	if err := s.ConfigureLocal(context.Background(), cfg); err != nil {
-		t.Fatal(err)
-	}
-	r := s.Execute(context.Background(), "sync", nil)
-	saved, err := readSchedule(cfg.StateDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if r.Downloaded != 1 || strings.Count(actions(r), "read_failed") != 11 || !r.Partial || saved.LastFullRun.IsZero() || len(saved.Known["lib"]) != 12 {
-		t.Errorf("known %v, report %+v", saved, r)
-	}
-	// They are new to every later run, which must reach the other new items.
-	silo.addMovie("movie:newer", "newer")
-	silo.broken["broken:a"] = http.StatusForbidden
-	r = s.Execute(context.Background(), "sync", map[string][]string{"lib": {"broken:a", "broken:b", "movie:newer"}})
-	if got := actions(r); got != "broken:a read_failed, broken:b read_failed, newer downloaded" {
-		t.Fatalf("run for new items: %s, errors %v", got, r.Errors)
-	}
-}
-
-// A run that Silo's outage cut short is repeated within the hour, but not so
-// that the repeats download more than the limit.
-func TestRepeatedRunsKeepDownloadLimit(t *testing.T) {
-	for limit, counted := range map[int]bool{0: false, 2: true} {
-		silo := newFakeSilo(t, "movies")
-		for i := range 15 {
-			id := string(rune('a' + i))
-			silo.addMovie("movie:"+id, "Movie "+id)
-		}
-		silo.served = func(path string) {
-			if path == "/catalog/items/movie:b" {
-				silo.failed = "/*"
-			}
-		}
-		s, cfg := newTestServer(t, silo, &fakeProvider{staged: stagedAudio(t)}, nil)
-		cfg.MaxDownloads = limit
-		if err := s.ConfigureLocal(context.Background(), cfg); err != nil {
-			t.Fatal(err)
-		}
-		r := s.Execute(context.Background(), "sync", nil)
-		saved, err := readSchedule(cfg.StateDir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if r.Downloaded != 1 || !strings.Contains(strings.Join(r.Errors, "\n"), "rest of its items were not checked") || saved.LastFullRun.IsZero() == counted {
-			t.Errorf("limit %d: last full run %v, report %+v", limit, saved.LastFullRun, r)
-		}
 	}
 }
 
 func TestCancelledListedRun(t *testing.T) {
-	silo := newFakeSilo(t, "movies")
-	silo.addMovie("movie:1", "One")
-	s, cfg := newTestServer(t, silo, &fakeProvider{staged: stagedAudio(t)}, nil)
-	if err := s.ConfigureLocal(context.Background(), cfg); err != nil {
-		t.Fatal(err)
-	}
-	for _, at := range []string{"/admin/catalog/items", "/catalog/items/movie:1"} {
+	w := settledWorld(t, true, 2)
+	w.sync()
+	w.silo.addMovie("movie:new", "New")
+	for _, at := range []string{"/admin/catalog/items", "/catalog/items/movie:new"} {
 		ctx, cancel := context.WithCancel(context.Background())
-		silo.mu.Lock()
-		silo.served = func(path string) {
+		w.silo.mu.Lock()
+		w.silo.served = func(path string) {
 			if path == at {
 				cancel()
 			}
 		}
-		silo.mu.Unlock()
-		if r := s.Execute(ctx, "sync", nil); r.State != "cancelled" || r.Downloaded != 0 {
+		w.silo.mu.Unlock()
+		if r := w.server.Execute(ctx, "sync", nil); r.State != "cancelled" || r.Downloaded != 0 {
 			t.Fatalf("cancelled at %s: %+v", at, r)
 		}
 		cancel()

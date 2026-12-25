@@ -1,217 +1,140 @@
 package pluginapp
 
 import (
-	"context"
-	"encoding/json"
-	"fmt"
+	"hash/crc32"
 	"slices"
-	"strings"
+	"time"
 
-	"github.com/crowquillx/silo-theme-songs/pkg/provider"
 	"github.com/crowquillx/silo-theme-songs/pkg/siloapi"
 )
 
-// readLibrary reads a whole library, from Silo's catalog listing when it can.
-func (s *Server) readLibrary(r *run, lib siloapi.Library, progress func(done, total int)) (siloapi.Inventory, error) {
-	if r.listing {
-		inv, err := r.api.ListedInventory(r.ctx, lib, progress)
-		if err == nil || r.ctx.Err() != nil {
-			return inv, err
-		}
-		s.log.Info("catalog listing unavailable; reading each item instead", "library", lib.Name, "reason", err)
-	}
-	return r.api.InventoryProgress(r.ctx, lib, progress)
+// clean remembers a full read of an item that found nothing wrong with it.
+// While Silo's catalog listing shows the item as it was, runs do not read it
+// again unless it needs something.
+type clean struct {
+	// Digest is siloapi's digest of the item.
+	Digest string `json:"d"`
+	// Read is when the item was read in full, in Unix seconds.
+	Read int64 `json:"r"`
+	// Missing holds the paths of files that Silo keeps for the item but does
+	// not list. Should one be back on disk, the item is refused.
+	Missing []string `json:"m,omitempty"`
 }
 
-// processLibrary handles every item of a library. Items known only from Silo's
-// catalog listing that need nothing are reported from it. All others are read
-// in full first, so what follows is the same as without the listing.
-func (s *Server) processLibrary(r *run, inv *siloapi.Inventory, general, anime *source) error {
-	lib := inv.Library
-	read := r.api.ReadListed(r.ctx, inv)
-	listed := len(inv.Listed) > 0
+// rereadItems is how often an item is read in full whatever the listing says,
+// for changes that it does not show. The day depends on the item's ID, so that
+// a thirtieth of a library is due each day.
+const rereadItems = 30 * 24 * 60 * 60
+
+func (c clean) due(id string, now time.Time) bool {
+	shift := int64(crc32.ChecksumIEEE([]byte(id)) % rereadItems)
+	return (c.Read+shift)/rereadItems != (now.Unix()+shift)/rereadItems
+}
+
+// readLibrary reads a whole library. Items in known that need nothing and that
+// Silo's catalog listing shows unchanged are not read: their report rows are
+// in kept. All others are read in full before any item is handled.
+//
+// Finding out what needs nothing takes the records as they are after
+// maintain, so that has run when kept is not nil.
+func (s *Server) readLibrary(r *run, lib siloapi.Library, sources []*source, known map[string]clean, progress func(done, total int)) (inv siloapi.Inventory, kept map[string][]Row, err error) {
+	if len(known) == 0 || !r.canList(s) {
+		inv, err = r.api.InventoryProgress(r.ctx, lib, progress)
+		return inv, nil, err
+	}
+	items, err := r.api.Catalog(r.ctx, lib)
+	if err != nil {
+		return siloapi.Inventory{Library: lib}, nil, err
+	}
+	inv, err = r.api.ListFiles(r.ctx, lib, items)
+	if err != nil {
+		// Without the listing nothing is kept.
+		s.log.Info("catalog listing unavailable; reading each item instead", "library", lib.Name, "reason", err)
+	} else {
+		if !r.preview {
+			for _, src := range sources {
+				s.maintain(r, src, lib.ID)
+			}
+		}
+		kept = s.unchanged(r, &inv, sources, known)
+	}
+	inv, err = r.api.ReadItems(r.ctx, items, inv, func(id string) bool { _, ok := kept[id]; return ok }, progress)
+	return inv, kept, err
+}
+
+// canList reports whether runs may rely on Silo's catalog listing. It asks
+// Silo once per run.
+func (r *run) canList(s *Server) bool {
+	if r.listing == nil {
+		// Files above a quality limit are listed, but not in full reads.
+		ok := !r.limited
+		if ok {
+			if err := r.api.CanList(r.ctx); err != nil {
+				s.log.Info("not using Silo's catalog listing; reading each item instead", "reason", err)
+				ok = false
+			}
+		}
+		r.listing = &ok
+	}
+	return *r.listing
+}
+
+// unchanged returns the report rows of the listed items that are as known says
+// and need nothing. It handles each as a preview, which changes nothing.
+func (s *Server) unchanged(r *run, inv *siloapi.Inventory, sources []*source, known map[string]clean) map[string][]Row {
+	general, anime := splitSources(sources)
 	inv.Index()
 	if anime != nil {
 		s.planAnime(r, *inv, general, anime)
 	}
-	// Reading an item in full changes inv.Items.
-	items := slices.Clone(inv.Items)
-	if listed {
-		position := make(map[string]int, len(items))
-		for i, item := range items {
-			position[item.ID] = i
-		}
-		defer func() {
-			slices.SortFunc(inv.Unread, func(a, b siloapi.Unread) int { return position[a.ID] - position[b.ID] })
-		}()
-	}
-	for i, item := range items {
+	now := time.Now()
+	kept := map[string][]Row{}
+	for i, item := range inv.Items {
 		if r.ctx.Err() != nil {
-			return nil
+			break
 		}
-		s.setProgress("%s: checking %s, %d of %d items, %d downloaded", taskName(r.mode), lib.Name, i, len(items), r.report.Downloaded)
-		r.choices = nil
-		if inv.Listed[item.ID] {
-			// One item's choices serve both passes, so no source is asked twice.
-			r.choices = map[string]choice{}
-			if rows, ok := s.settled(r, *inv, item, general, anime); ok {
-				for _, row := range rows {
-					r.report.add(row)
-				}
-				continue
-			}
-			for _, v := range append(sharing(*inv, item), item) {
-				if err := read(v); err != nil {
-					return err
-				}
-			}
-			// A read that found other files made a new list of them.
-			inv.Reindex()
+		c := known[item.ID]
+		if c.Digest == "" || c.Digest != inv.Digest(item) || c.due(item.ID, now) {
+			continue
 		}
-		if listed {
-			at := slices.IndexFunc(inv.Items, func(v siloapi.Item) bool { return v.ID == item.ID })
-			if at < 0 {
-				continue // unread
-			}
-			item = inv.Items[at]
-			if r.animeTargets[item.ID] != nil {
-				// They were planned from the listing, which has no season IDs.
-				r.animeTargets[item.ID] = append([]Target{{Item: item}}, seasonTargets(*inv, item)...)
-			}
+		s.setProgress("%s: checking %s, %d of %d items", taskName(r.mode), inv.Library.Name, i, len(inv.Items))
+		for _, path := range c.Missing {
+			inv.Unmatched[item.ID] = append(inv.Unmatched[item.ID], siloapi.File{Path: path})
 		}
-		s.processItem(r, *inv, item, general, anime)
+		try := *r
+		try.preview, try.report = true, &Report{}
+		s.processItem(&try, *inv, item, general, anime)
+		if !slices.ContainsFunc(try.report.Rows, needsRead) && len(try.report.Errors) == 0 {
+			kept[item.ID] = try.report.Rows
+		}
 	}
-	return nil
+	return kept
 }
 
-// sharing returns the other listed items with a file in one of item's folders.
-// Such a folder is refused for all of them, so each needs a full read anyway.
-// Reading them together keeps the files of one that cannot be read out of the
-// inventory, as in a run without the listing.
-func sharing(inv siloapi.Inventory, item siloapi.Item) []siloapi.Item {
-	var folders []string
-	for _, f := range inv.ItemFiles(item.ID) {
-		for _, root := range inv.Library.Paths {
-			root = strings.TrimSuffix(root, "/") + "/"
-			if rel, ok := strings.CutPrefix(f.Path, root); ok {
-				if name, _, nested := strings.Cut(rel, "/"); nested && !slices.Contains(folders, root+name+"/") {
-					folders = append(folders, root+name+"/")
-				}
-			}
-		}
-	}
-	ids := map[string]bool{}
-	for _, dir := range folders {
-		for _, f := range inv.FilesWithin(dir) {
-			if f.ItemID != item.ID && inv.Listed[f.ItemID] {
-				ids[f.ItemID] = true
-			}
-		}
-	}
-	if len(ids) == 0 {
-		return nil
-	}
-	var items []siloapi.Item
-	for _, v := range inv.Items {
-		if ids[v.ID] {
-			items = append(items, v)
-		}
-	}
-	return items
-}
-
-// settled returns the report rows of a listed item that needs no work: every
-// theme is in place, or it has none. It changes nothing. ok is false when the
-// item must be read in full.
-func (s *Server) settled(r *run, inv siloapi.Inventory, item siloapi.Item, general, anime *source) (rows []Row, ok bool) {
-	if r.skips(item) {
-		return nil, true
-	}
-	try := *r
-	try.preview, try.report = true, &Report{}
-	s.processItem(&try, inv, item, general, anime)
-	return try.report.Rows, len(try.report.Rows) > 0 && settledRows(try.report.Rows)
-}
-
-func settledRows(rows []Row) bool {
-	for _, row := range rows {
-		switch row.Action {
-		case "discovered", "no_theme":
-		case "preserved":
-			if strings.HasPrefix(row.Reason, "cannot inspect") {
-				return false
-			}
-		case "source_unavailable":
-			// The source has no theme for the item, rather than failing.
-			if !strings.HasSuffix(row.Reason, ": "+string(provider.Absent)) && !strings.HasSuffix(row.Reason, ": "+string(provider.MissingID)) {
-				return false
-			}
-		default:
-			return false
-		}
+// needsRead reports whether a row found for an item from the listing is only
+// certain, or can only be acted on, after a full read.
+func needsRead(row Row) bool {
+	switch row.Action {
+	case "discovered", "preserved", "no_theme", "source_unavailable", "needs_review", "selection_changed", "destination_unconfirmed":
+		return false
 	}
 	return true
 }
 
-// choice is a source's answer for an item.
-type choice struct {
-	candidates []Candidate
-	claimed    bool
-	err        error
+// remember returns what to keep of a full read of an item whose rows are
+// given, or false when the next run must read it again.
+func remember(inv *siloapi.Inventory, item siloapi.Item, rows []Row) (clean, bool) {
+	refused := slices.ContainsFunc(rows, func(row Row) bool { return row.Action == "refused" || row.Action == "deferred" })
+	c := clean{Digest: inv.Digest(item), Read: time.Now().Unix()}
+	for _, f := range inv.Unmatched[item.ID] {
+		c.Missing = append(c.Missing, f.Path)
+	}
+	return c, c.Digest != "" && !refused
 }
 
-// choose asks a source about targets, once per item for the same question.
-func (r *run) choose(kind string, src *source, targets []Target, ask func() choice) choice {
-	if r.choices == nil {
-		return ask()
+func splitSources(sources []*source) (general, anime *source) {
+	if len(sources) > 1 {
+		anime = sources[1]
 	}
-	key := kind + " " + src.name
-	for _, t := range targets {
-		// Only what the sources use: the listing has no season IDs.
-		item, season := t.Item, -1
-		item.Versions, item.Themes = nil, nil
-		if t.Season != nil {
-			season = t.Season.Number
-		}
-		data, _ := json.Marshal([]any{item, season, t.Episodes, t.Paths})
-		key += string(data)
-	}
-	c, ok := r.choices[key]
-	if !ok {
-		c = ask()
-		r.choices[key] = c
-	}
-	return c
-}
-
-func (r *run) selectThemes(ctx context.Context, src *source, target Target) ([]Candidate, error) {
-	c := r.choose("select", src, []Target{target}, func() choice {
-		candidates, err := src.provider.Select(ctx, target)
-		return choice{candidates: candidates, err: err}
-	})
-	return c.candidates, c.err
-}
-
-func (r *run) claims(src *source, claimer Claimer, targets []Target) (bool, error) {
-	c := r.choose("claims", src, targets, func() choice {
-		claimed, err := claimer.Claims(r.ctx, targets)
-		return choice{claimed: claimed, err: err}
-	})
-	return c.claimed, c.err
-}
-
-// reportUnread reports the items a library read left out, before the rows and
-// errors that follow the given positions.
-func reportUnread(report *Report, inv siloapi.Inventory, row, problem int) {
-	n := len(inv.Unread)
-	if n == 0 {
-		return
-	}
-	report.Partial = true
-	report.Errors = slices.Insert(report.Errors, problem, fmt.Sprintf("Partial run: %d of %d items in library %s could not be read from Silo and were skipped. The next run tries them again.", n, n+len(inv.Items), inv.Library.Name))
-	rows := make([]Row, 0, n)
-	for _, u := range inv.Unread {
-		rows = append(rows, unreadRow(u))
-	}
-	report.Rows = slices.Insert(report.Rows, row, rows...)
+	return sources[0], anime
 }

@@ -120,21 +120,11 @@ A folder that holds a video Silo does not list for the item is left alone, since
 
 Every run checks that the themes it downloaded are still there and unchanged. It reads a theme in full when its size, inode or timestamps changed since the last full read, and otherwise about once a month (every 23 to 30 days). An edited, replaced or deleted theme is therefore noticed by the next run, while damage that leaves no trace in the file's metadata, such as a failing disk, can take a month to show up. So can an edit on a file system that does not record when a file last changed, such as FAT, if it keeps the theme's size and modification time. A theme is always read in full before the plugin removes or replaces it.
 
-### How the plugin reads a library
-
-On Silo versions whose administrator catalog listing includes file paths (November 2026 and later), a full run reads each library from that listing, 200 movies, series and episodes per request. Items that need nothing are reported from it: their theme is in place, their folder has your own theme, or the source has none. The plugin reads every other item in full before it reports it or downloads anything, and once more right before it saves a file. A run on a large library whose themes are in place then sends Silo a small fraction of the requests it otherwise would.
-
-The listing leaves out rows Silo keeps for files it no longer finds and the folder Silo recorded for each file. If one of those is why an item would be refused, an item that already has its theme is still reported as `discovered`, `preserved` or without a theme. The plugin reads every item in full, as before, when Silo has no such listing, refuses it to the API key or fails while listing, and when the profile or the API key's account has a playback quality limit.
-
 ### When Silo is slow to answer
 
 Each request to Silo's API may take 30 seconds; **Silo API timeout** in the advanced settings changes that, from 10 to 300. A request that times out is sent once more, and one that fails with a broken connection or HTTP 502, 503 or 504 up to twice more.
 
-An item that still cannot be read because of a timeout, a broken connection or an HTTP 5xx answer is skipped, and the rest of its library is processed. The Theme Songs page then calls the run a partial run and lists the item as `read_failed`, and the log names its content ID and the API endpoint. The next full run tries it again, as does the next run for new items in that library. A folder that also holds a skipped item's video still gets no theme, since that video counts as unknown. When ten items in a row fail, or Silo refuses a request or limits the request rate, a full run gives up on the library until the next run.
-
-A run that reads a library from the catalog listing reads single items between downloads, and a run for new items reads only those. These runs skip any item that fails, whatever the reason, such as an item that left Silo in the meantime. After every ten item reads that fail with none succeeding in between, they check that Silo still answers. They give up on the library only if it does not, if it limits the request rate, or after 100 such failures.
-
-When a full run gives up like that because Silo does not answer or limits requests, the report keeps what the run had already done, and the plugin starts another full run within about an hour instead of a day. With a **Downloads per run** limit it does so only if the run had not downloaded anything, so the repeats do not exceed the limit.
+An item that still cannot be read because of a timeout, a broken connection or an HTTP 5xx answer is skipped, and the rest of its library is processed. The Theme Songs page then calls the run a partial run and lists the item as `read_failed`, and the log names its content ID and the API endpoint. The next full run tries it again, as does the next run for new items in that library. A folder that also holds a skipped item's video still gets no theme, since that video counts as unknown. When ten items in a row fail, or Silo refuses a request or limits the request rate, the plugin gives up on the library until the next run.
 
 ### How Silo runs the plugin
 
