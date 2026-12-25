@@ -448,6 +448,9 @@ func resolveSnapshot(s *Snapshot, q Query, source string) Result {
 	// leaves the season unresolved; duplicate routes to the same ID were merged.
 	for i, a := range out.Matches {
 		for _, b := range out.Matches[i+1:] {
+			if a.AniDBID == b.AniDBID {
+				continue // regular and special episodes of one anime
+			}
 			for _, x := range a.Coverage {
 				for _, y := range b.Coverage {
 					if (x.Open || y.First <= x.Last) && (y.Open || x.First <= y.Last) {

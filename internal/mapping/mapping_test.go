@@ -223,3 +223,17 @@ func TestAnimeListsRowsApplyOnlyToTheirProvider(t *testing.T) {
 		}
 	}
 }
+
+func TestOneAnimeAsRegularAndSpecialIsNotAmbiguous(t *testing.T) {
+	primary, e := ParseAniBridge([]byte(`{"$meta":{"schema_version":"3"},"tmdb_show:12:s4":{"anidb:11350:R":{"1-4":"1-4"},"anidb:11350:S":{"4-5":"1-2"}},"tmdb_show:12:s5":{"anidb:11350:R":{"1-4":"1-4"},"anidb:11350:S":{"4-5":"1-2"},"anidb:7:R":{"5-6":"1-2"}}}`))
+	if e != nil {
+		t.Fatal(e)
+	}
+	r := NewResolver(primary, nil)
+	if got := r.Resolve(Query{Provider: "tmdb_show", ID: "12", Season: 4}); got.Status != Resolved || matchIDs(got) != "11350,11350" {
+		t.Fatalf("one anime: %+v", got)
+	}
+	if got := r.Resolve(Query{Provider: "tmdb_show", ID: "12", Season: 5}); got.Status != Ambiguous {
+		t.Fatalf("two anime: %+v", got)
+	}
+}
