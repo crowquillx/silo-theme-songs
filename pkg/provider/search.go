@@ -37,13 +37,29 @@ type SearchOptions struct {
 }
 
 var videoID = regexp.MustCompile(`^[A-Za-z0-9_-]{11}$`)
-var words = regexp.MustCompile(`[^a-z0-9]+`)
+var separators = regexp.MustCompile(`[^\p{L}\p{M}\p{Nd}]+`)
+
+// unspaced matches scripts that are written without spaces, or next to Latin
+// words without one.
+var unspaced = regexp.MustCompile(`[\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}ー\p{Thai}\p{Lao}\p{Khmer}\p{Myanmar}]`)
+
+// titleWords returns a title in lower case with single spaces between words.
+// Each unspaced character counts as a word.
+func titleWords(title string) string {
+	title = separators.ReplaceAllString(strings.ToLower(title), " ")
+	return strings.Join(strings.Fields(unspaced.ReplaceAllString(title, " $0 ")), " ")
+}
 
 // Search produces candidates only. The caller must persist an explicit operator
 // URL selection before passing any result to Fetch.
 func (d *Downloader) Search(ctx context.Context, o SearchOptions) (_ []ReviewCandidate, resultErr error) {
 	if strings.TrimSpace(o.Title) == "" || len(o.Title) > 300 {
 		return nil, &Error{Malformed, "search title"}
+	}
+	needle := titleWords(o.Title)
+	if needle == "" {
+		// Nothing in the title could tell one video from another.
+		return nil, nil
 	}
 	ytdlp, _, e := d.ytdlp(ctx)
 	if e != nil {
@@ -97,7 +113,6 @@ func (d *Downloader) Search(ctx context.Context, o SearchOptions) (_ []ReviewCan
 	if json.Unmarshal(data, &listing) != nil || len(listing.Entries) > 8 {
 		return nil, &Error{Malformed, "candidate metadata"}
 	}
-	needle := strings.TrimSpace(words.ReplaceAllString(strings.ToLower(o.Title), " "))
 	var result []ReviewCandidate
 	for _, v := range listing.Entries {
 		if !videoID.MatchString(v.ID) || v.Title == "" || v.Duration > 900 || v.LiveStatus == "is_live" || v.LiveStatus == "is_upcoming" {
@@ -106,7 +121,7 @@ func (d *Downloader) Search(ctx context.Context, o SearchOptions) (_ []ReviewCan
 		if v.Availability != "" && v.Availability != "public" && v.Availability != "unlisted" {
 			continue
 		}
-		title := strings.TrimSpace(words.ReplaceAllString(strings.ToLower(v.Title), " "))
+		title := titleWords(v.Title)
 		if !strings.Contains(" "+title+" ", " "+needle+" ") {
 			continue
 		}
