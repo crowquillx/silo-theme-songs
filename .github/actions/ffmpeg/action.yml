@@ -25,6 +25,7 @@ runs:
         sudo chown -R "$USER" ~/ffmpeg-debs
     - shell: bash
       run: |
-        sudo dpkg --install ~/ffmpeg-debs/*.deb > /dev/null
+        # apt orders the packages and fetches any that the cache lacks.
+        sudo apt-get install -y ~/ffmpeg-debs/*.deb > /dev/null
         ffmpeg -version | head -1
         ffprobe -version | head -1
