@@ -93,7 +93,7 @@ func TestShortListingsEndInAWholeOne(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := recordListing(cfg, map[string]listed{"lib": got}); err != nil {
+		if err := recordListing(cfg, map[string]listed{"lib": got}, nil); err != nil {
 			t.Fatal(err)
 		}
 		if slices.Contains(got.Unread, "m3") {
@@ -335,7 +335,7 @@ func TestStoppedRunLeavesItemsUnread(t *testing.T) {
 	full := map[string][]string{"lib": {"a"}, "other": {"x"}}
 	if err := errors.Join(
 		recordRun(cfg, true, full, nil, []string{"lib", "other"}),
-		recordListing(cfg, map[string]listed{"lib": {Unread: []string{"b", "c"}}}),
+		recordListing(cfg, map[string]listed{"lib": {Unread: []string{"b", "c"}}}, nil),
 		recordRun(cfg, false, map[string][]string{"lib": {"b"}}, nil, []string{"lib", "other"}),
 	); err != nil {
 		t.Fatal(err)

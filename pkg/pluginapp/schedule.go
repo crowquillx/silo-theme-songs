@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"slices"
 	"strconv"
@@ -53,6 +54,23 @@ type schedule struct {
 	Listed map[string]listed `json:"listed,omitempty"`
 	// Removals counts the scans that reported missing files per library.
 	Removals map[string]int `json:"removals,omitempty"`
+	// Scans counts the scans noted per library since it was last listed. It is
+	// saved so that a plugin stopped before that looks when it runs again.
+	Scans map[string]int `json:"scans,omitempty"`
+}
+
+// pending names the libraries whose new items were not handled yet.
+func (s schedule) pending() []string {
+	var ids []string
+	for id := range s.Scans {
+		ids = append(ids, id)
+	}
+	for id, l := range s.Listed {
+		if s.Scans[id] == 0 && (l.Due || len(l.Again) > 0) {
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }
 
 // listed is what a listing of a library found beside its known items.
@@ -67,6 +85,18 @@ type listed struct {
 	Removals int `json:"removals,omitempty"`
 	// Short counts the listings since the last one of the whole library.
 	Short int `json:"short,omitempty"`
+	// Due marks unread items for which a run was to start and none finished.
+	Due bool `json:"due,omitempty"`
+	// Early marks a listing made while scans were still coming in. A series
+	// can still gain seasons then, so what the run reads goes into Again.
+	Early bool `json:"early,omitempty"`
+	// Again holds known items to read once more when the scans have settled.
+	Again []string `json:"again,omitempty"`
+}
+
+func (l listed) equal(o listed) bool {
+	return slices.Equal(l.Unread, o.Unread) && slices.Equal(l.Gone, o.Gone) && slices.Equal(l.Again, o.Again) &&
+		l.Removals == o.Removals && l.Short == o.Short && l.Due == o.Due && l.Early == o.Early
 }
 
 // scheduleMu guards each change of the schedule file, from reading the old
@@ -184,6 +214,10 @@ func recordRun(cfg Config, full bool, read map[string][]string, state map[string
 				}
 			}
 			if l, ok := saved.Listed[id]; ok {
+				l.Due = false
+				if l.Early {
+					l.Again = append(l.Again, ids...)
+				}
 				l.Unread = slices.DeleteFunc(l.Unread, func(v string) bool { return seen[v] })
 				saved.Listed[id] = l
 			}
@@ -194,7 +228,9 @@ func recordRun(cfg Config, full bool, read map[string][]string, state map[string
 
 // recordListing saves what listings after a scan found, so that an item
 // stays unread until a run reads it, even when that run fails or is stopped.
-func recordListing(cfg Config, found map[string]listed) error {
+// scans holds the scans noted before the listings of the libraries that need
+// no other look; later ones still count.
+func recordListing(cfg Config, found map[string]listed, scans map[string]int) error {
 	scheduleMu.Lock()
 	defer scheduleMu.Unlock()
 	saved, err := readSchedule(cfg.StateDir)
@@ -202,9 +238,19 @@ func recordListing(cfg Config, found map[string]listed) error {
 		return err
 	}
 	changed := false
+	for id, n := range scans {
+		if n > 0 && saved.Scans[id] == n {
+			delete(saved.Scans, id)
+			changed = true
+		}
+	}
 	for id, l := range found {
-		if old, ok := saved.Listed[id]; ok && slices.Equal(old.Unread, l.Unread) && slices.Equal(old.Gone, l.Gone) && old.Removals == l.Removals && old.Short == l.Short {
+		if old, ok := saved.Listed[id]; ok && old.equal(l) {
 			continue
+		}
+		// Items to read again are not known until a run has read them.
+		if unread := idSet(l.Unread); len(unread) > 0 {
+			saved.Known[id] = slices.DeleteFunc(saved.Known[id], func(v string) bool { return unread[v] })
 		}
 		if saved.Listed == nil {
 			saved.Listed = map[string]listed{}
@@ -230,6 +276,21 @@ func recordRemoval(cfg Config, library string) error {
 		saved.Removals = map[string]int{}
 	}
 	saved.Removals[library]++
+	return writeSchedule(cfg.StateDir, saved)
+}
+
+// recordScan saves that a library waits for a look.
+func recordScan(cfg Config, library string) error {
+	scheduleMu.Lock()
+	defer scheduleMu.Unlock()
+	saved, err := readSchedule(cfg.StateDir)
+	if err != nil {
+		return err
+	}
+	if saved.Scans == nil {
+		saved.Scans = map[string]int{}
+	}
+	saved.Scans[library]++
 	return writeSchedule(cfg.StateDir, saved)
 }
 
@@ -266,10 +327,11 @@ func (s *Server) automateLocked() {
 }
 
 // automate checks hourly whether a full run is due, starting shortly after
-// the plugin is active and configured. It stops when ctx ends.
+// the plugin is active and configured. When none is, it first looks for the
+// new items an earlier process did not get to. It stops when ctx ends.
 func (s *Server) automate(ctx context.Context, cfg Config) {
 	wait := s.startDelay
-	for {
+	for first := true; ; first = false {
 		select {
 		case <-ctx.Done():
 			return
@@ -283,6 +345,8 @@ func (s *Server) automate(ctx context.Context, cfg Config) {
 		if err != nil || saved.Settings != cfg.fingerprint() || time.Since(saved.LastFullRun) >= fullRunInterval {
 			s.log.Info("starting automatic run")
 			s.start("sync", nil, false)
+		} else if first {
+			s.lookFor(ctx, saved.pending())
 		}
 	}
 }
@@ -363,14 +427,67 @@ func (s *Server) noteRemoval(library string) {
 	}
 }
 
+// maxScanWait is how long, in scanDelays, a look waits for scans to settle. An
+// import can send events less than a scanDelay apart for hours. After a look
+// that failed, events bring the next one forward less.
+const (
+	maxScanWait       = 2
+	maxScanWaitFailed = 8
+)
+
+// noteScan plans a look for the new items of a library, scanDelay after the
+// last scan and at most maxScanWait after the first one.
 func (s *Server) noteScan(library string) {
+	s.mu.RLock()
+	cfg, ok, first := s.cfg, s.auto && s.general != nil, !s.scanned[library]
+	s.mu.RUnlock()
+	if !ok {
+		return
+	}
+	// Saved before the look is planned, so that the look finds it, and once
+	// for all scans until then.
+	if first {
+		if err := recordScan(cfg, library); err != nil {
+			s.log.Warn("cannot save the run schedule after a scan", "error", err)
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.auto || s.general == nil {
+	if s.general == nil {
 		return
 	}
 	s.scanned[library] = true
-	s.lookLocked(s.scanDelay)
+	s.lastScan = time.Now()
+	// Stopping the jobs drops the timer, and with it the planned look.
+	if s.lookBy.IsZero() || s.scanTimer == nil {
+		most := time.Duration(maxScanWait)
+		if s.lookFailed {
+			most = maxScanWaitFailed
+		}
+		s.lookBy = s.lastScan.Add(most * s.scanDelay)
+	}
+	wait := s.scanDelay
+	// Each run may download max_downloads themes, so with that limit an import
+	// still gets one run.
+	if s.cfg.MaxDownloads == 0 {
+		wait = min(wait, s.lookBy.Sub(s.lastScan))
+	}
+	s.lookLocked(wait)
+}
+
+// lookFor plans a look at libraries without a new scan, unless one is planned.
+func (s *Server) lookFor(ctx context.Context, libraries []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ctx.Err() != nil || len(libraries) == 0 {
+		return
+	}
+	for _, id := range libraries {
+		s.scanned[id] = true
+	}
+	if s.lookBy.IsZero() {
+		s.lookLocked(s.scanDelay)
+	}
 }
 
 // lookLocked looks for new items after wait, in place of any look already
@@ -397,14 +514,17 @@ func (s *Server) lookAgain(ctx context.Context, libraries map[string]bool) {
 	if ctx.Err() != nil {
 		return
 	}
-	if len(libraries) == 0 {
+	s.lookFailed = len(libraries) > 0
+	if !s.lookFailed {
 		s.lookRetries = 0
 		return
 	}
 	for id := range libraries {
 		s.scanned[id] = true
 	}
-	if s.scanTimer != nil && s.scanTimer.Stop() {
+	s.lookBy = time.Time{}
+	// While scans keep coming in, the look after the last one is still to come.
+	if s.scanTimer != nil && s.scanTimer.Stop() || time.Since(s.lastScan) < s.scanDelay {
 		s.lookLocked(s.scanDelay)
 	} else if s.lookRetries < len(lookRetryWaits) {
 		s.lookLocked(lookRetryWaits[s.lookRetries] * s.scanDelay)
@@ -420,6 +540,7 @@ func (s *Server) runNewItems(ctx context.Context) {
 		s.mu.Unlock()
 		return
 	}
+	s.lookBy = time.Time{}
 	if len(s.jobs) > 0 || s.looking {
 		// The scans a run requests for its own themes cause most events.
 		// What it reads is saved when it ends, so look once after that.
@@ -428,6 +549,7 @@ func (s *Server) runNewItems(ctx context.Context) {
 		return
 	}
 	s.looking = true
+	early := time.Since(s.lastScan) < s.scanDelay
 	scanned := s.scanned
 	s.scanned = map[string]bool{}
 	cfg, api := s.cfg, s.client
@@ -452,9 +574,14 @@ func (s *Server) runNewItems(ctx context.Context) {
 		return
 	}
 	only, found, failed := map[string][]string{}, map[string]listed{}, map[string]bool{}
+	var unsettled []string
 	for _, lib := range libs {
 		if !scanned[lib.ID] || !lib.Enabled || !cfg.selected(lib) {
 			continue
+		}
+		last := saved.Listed[lib.ID]
+		if !early && len(last.Again) > 0 {
+			s.readAgain(saved, lib)
 		}
 		l, err := listNew(ctx, api, lib, saved)
 		if err != nil {
@@ -462,19 +589,46 @@ func (s *Server) runNewItems(ctx context.Context) {
 			failed[lib.ID] = true
 			continue
 		}
+		l.Due, l.Early = len(l.Unread) > 0, early
+		if early {
+			l.Again = last.Again
+			if l.Due || len(l.Again) > 0 {
+				unsettled = append(unsettled, lib.ID)
+			}
+		}
 		found[lib.ID] = l
-		if len(l.Unread) > 0 {
+		if l.Due {
 			only[lib.ID] = l.Unread
 		}
 	}
 	s.lookAgain(ctx, failed)
-	if err := recordListing(cfg, found); err != nil {
+	s.lookFor(ctx, unsettled)
+	maps.DeleteFunc(saved.Scans, func(id string, _ int) bool { return !scanned[id] || failed[id] })
+	if err := recordListing(cfg, found, saved.Scans); err != nil {
 		s.log.Warn("cannot save the run schedule after a scan", "error", err)
 	}
 	if len(only) > 0 {
 		s.log.Info("starting a run for new items", "libraries", len(only))
 		s.start("sync", only, false)
 	}
+}
+
+// readAgain makes the items read while scans were coming in unread ones for the
+// listing that follows. A movie whose theme is saved needs nothing more.
+func (s *Server) readAgain(saved schedule, lib siloapi.Library) {
+	s.mu.RLock()
+	general := s.general
+	s.mu.RUnlock()
+	l := saved.Listed[lib.ID]
+	again := map[string]bool{}
+	for _, id := range l.Again {
+		if lib.Type != "movies" && lib.Type != "movie" || !managesItem(general, id) {
+			again[id] = true
+			l.Unread = append(l.Unread, id)
+		}
+	}
+	saved.Listed[lib.ID] = l
+	saved.Known[lib.ID] = slices.DeleteFunc(saved.Known[lib.ID], func(id string) bool { return again[id] })
 }
 
 // maxShortListings is how many listings in a row may stop early. An item they

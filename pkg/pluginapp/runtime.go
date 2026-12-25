@@ -184,6 +184,11 @@ type Server struct {
 	confirmWaits []time.Duration
 	scanned      map[string]bool
 	scanTimer    *time.Timer
+	// lastScan is when the last scan was noted, and lookBy the latest time for
+	// the look at the scans since the one before. lookFailed marks a last look
+	// that could not list every library.
+	lastScan, lookBy time.Time
+	lookFailed       bool
 	// looking is set while runNewItems lists libraries.
 	looking bool
 	// lookRetries counts the looks planned since the last one that worked.
