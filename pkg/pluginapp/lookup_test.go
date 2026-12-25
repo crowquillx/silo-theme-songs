@@ -7,6 +7,7 @@ import (
 	"slices"
 	"testing"
 
+	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 	"github.com/crowquillx/silo-theme-songs/pkg/provider"
 )
 
@@ -117,5 +118,30 @@ func TestLinkIsConfirmedBeforeDownload(t *testing.T) {
 	p.candidates = []Candidate{*p.current}
 	if r := s.Execute(ctx, "sync", nil); r.Downloaded != 0 || !hasAction(r.Rows, "discovered") || p.confirms != 2 {
 		t.Fatalf("next run: %+v", r.Rows)
+	}
+}
+
+// Only a run started from the page asks for the newest answers.
+func TestRunFromThePageIsFresh(t *testing.T) {
+	ctx := context.Background()
+	silo := newFakeSilo(t, "movies")
+	silo.addMovie("1", "Movie")
+	p := &lookupProvider{fakeProvider: fakeProvider{staged: stagedAudio(t)}}
+	s, cfg := newTestServer(t, silo, p, nil)
+	if err := s.ConfigureLocal(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	<-s.start("sync", nil, false).done
+	r, err := s.Handle(ctx, &pluginv1.HandleHTTPRequest{Method: "POST", Path: "/run", Body: []byte("mode=sync")})
+	if err != nil || r.GetStatusCode() != 303 {
+		t.Fatal(r, err)
+	}
+	eventually(t, "the run did not end", func() bool {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		return len(s.jobs) == 0
+	})
+	if !slices.Equal(p.fresh, []bool{false, true}) {
+		t.Fatalf("fresh runs: %v", p.fresh)
 	}
 }

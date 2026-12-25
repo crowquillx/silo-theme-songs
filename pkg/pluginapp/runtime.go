@@ -465,7 +465,7 @@ func (s *Server) Run(ctx context.Context, req *pluginv1.RunScheduledTaskRequest)
 	if mode == "" {
 		return nil, errors.New("unknown theme task")
 	}
-	j := s.start(mode, nil)
+	j := s.start(mode, nil, false)
 	// Answer shortly before the RPC deadline; the run itself continues.
 	var budget <-chan time.Time
 	if deadline, ok := ctx.Deadline(); ok {
@@ -502,8 +502,9 @@ func (s *Server) Run(ctx context.Context, req *pluginv1.RunScheduledTaskRequest)
 // start runs a task detached from the caller. Silo gives each Run call a
 // 10-second control deadline, far shorter than a library read or download.
 // A run already in progress for the same work is reused. only limits a run
-// to listed items per library; nil reads every selected library.
-func (s *Server) start(mode string, only map[string][]string) *job {
+// to listed items per library; nil reads every selected library. fresh marks
+// a run someone started from the page.
+func (s *Server) start(mode string, only map[string][]string, fresh bool) *job {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// With dry run on, Download does what Preview does, so both share a run.
@@ -524,7 +525,7 @@ func (s *Server) start(mode string, only map[string][]string) *job {
 	go s.keepRunning(j.done)
 	go func() {
 		defer cancel()
-		j.report = s.Execute(ctx, mode, only)
+		j.report = s.execute(ctx, mode, only, fresh)
 		s.forget(j)
 		close(j.done)
 	}()
@@ -626,7 +627,11 @@ const extractionPaused = "YouTube downloads are paused after repeated yt-dlp fai
 
 // Execute runs a task. mode is "sync" or "preview"; only limits the run to
 // listed items per library.
-func (s *Server) Execute(ctx context.Context, mode string, only map[string][]string) (report Report) {
+func (s *Server) Execute(ctx context.Context, mode string, only map[string][]string) Report {
+	return s.execute(ctx, mode, only, false)
+}
+
+func (s *Server) execute(ctx context.Context, mode string, only map[string][]string, fresh bool) (report Report) {
 	s.work.Lock()
 	defer s.work.Unlock()
 	report = Report{State: "complete", Mode: mode, At: time.Now().UTC(), NewItems: only != nil, Rows: []Row{}}
@@ -724,7 +729,7 @@ func (s *Server) Execute(ctx context.Context, mode string, only map[string][]str
 		}
 	}
 	if o, ok := general.provider.(RunObserver); ok {
-		o.BeginRun(only == nil)
+		o.BeginRun(only == nil, fresh)
 		defer func() {
 			if e := o.EndRun(report.State != "cancelled" && !report.Partial); e != nil {
 				s.log.Warn("cannot save theme links", "error", e)
@@ -939,22 +944,18 @@ func managesItem(src *source, itemID string) bool {
 	if src == nil {
 		return false
 	}
-	for _, r := range src.engine.Records() {
-		if r.Destination.ItemID == itemID && r.Status != engine.Failed {
-			return true
-		}
-	}
-	return false
+	return src.engine.Manages(itemID)
 }
 
 // seasonTargets returns one target per season with episodes on disk.
 func seasonTargets(inv siloapi.Inventory, item siloapi.Item) []Target {
 	var targets []Target
+	files := inv.ItemFiles(item.ID)
 	for _, season := range inv.Seasons[item.ID] {
 		eps := []int{}
 		paths := []string{}
-		for _, f := range inv.Files {
-			if f.ItemID == item.ID && f.Season == season.Number {
+		for _, f := range files {
+			if f.Season == season.Number {
 				eps = append(eps, f.Episode)
 				paths = append(paths, f.Path)
 			}
@@ -973,17 +974,11 @@ func (s *Server) planAnime(r *run, inv siloapi.Inventory, general, anime *source
 	r.animeTargets = map[string][]Target{}
 	var plan []Target
 	if r.cfg.animeLibrary(inv.Library.ID) {
-		managed := map[string]bool{}
-		for _, record := range general.engine.Records() {
-			if record.Status != engine.Failed {
-				managed[record.Destination.ItemID] = true
-			}
-		}
 		for _, item := range inv.Items {
 			if r.ctx.Err() != nil {
 				return
 			}
-			if item.Type != "series" || managed[item.ID] || slices.Contains(r.cfg.ExcludeItems, item.ID) {
+			if item.Type != "series" || managesItem(general, item.ID) || slices.Contains(r.cfg.ExcludeItems, item.ID) {
 				continue
 			}
 			targets := append([]Target{{Item: item}}, seasonTargets(inv, item)...)
@@ -1118,7 +1113,11 @@ func (s *Server) processTarget(r *run, src *source, inv siloapi.Inventory, item 
 	}
 	profile, redownload := r.cfg.audioProfile(), r.cfg.redownload()
 	if src.anime && !redownload {
-		reportObsolete(report, store.Records(), dests, candidates)
+		var records []engine.Record
+		for _, d := range dests {
+			records = append(records, store.RecordsAt(d.LocalPath)...)
+		}
+		reportObsolete(report, records, dests, candidates)
 	}
 	if len(candidates) == 0 {
 		// Nothing selected can also mean a source lacks data for now, so
@@ -1145,7 +1144,7 @@ func (s *Server) processTarget(r *run, src *source, inv siloapi.Inventory, item 
 				continue
 			}
 			stableID := sourceID(candidate)
-			records := store.Records()
+			records := store.RecordsAt(dest.LocalPath)
 			// replaces says why a download replaces a managed theme.
 			replaces := ""
 			if !src.anime && changedSelection(records, dest, stableID) {
@@ -1210,7 +1209,7 @@ func (s *Server) processTarget(r *run, src *source, inv siloapi.Inventory, item 
 				report.add(out)
 				continue
 			}
-			if blocked(store.Records(), dest) {
+			if blocked(store.RecordsAt(dest.LocalPath), dest) {
 				out.Action = "destination_unconfirmed"
 				out.Reason = "waiting for Silo to list the previous theme in this folder"
 				report.add(out)
@@ -1290,7 +1289,7 @@ func (s *Server) processTarget(r *run, src *source, inv siloapi.Inventory, item 
 // every selected theme is saved there, so the folder is never left without
 // one. Protected, stale and unconfirmed themes are left alone.
 func (s *Server) removeMismatched(r *run, src *source, item siloapi.Item, season int, dest destinations.Destination, candidates []Candidate, profile string) {
-	records := src.engine.Records()
+	records := src.engine.RecordsAt(dest.LocalPath)
 	wanted := map[string]bool{}
 	for _, c := range candidates {
 		if c.ID == "" {
@@ -1366,10 +1365,20 @@ func rereadItem(r *run, inv siloapi.Inventory, item siloapi.Item, season *siloap
 	return inv, nil, errors.New("season moved or was removed")
 }
 
+// stampSaveEvery is how often maintain saves what it has read so far.
+var stampSaveEvery = 5 * time.Minute
+
 // maintain rechecks a library's published themes: their files, their
 // destinations, and whether Silo lists them yet.
 func (s *Server) maintain(r *run, src *source, library string) {
 	store, report := src.engine, r.report
+	saveStamps := func() {
+		if e := store.SaveStamps(); e != nil {
+			// The themes are fine; the next run only reads them in full again.
+			s.log.Warn("cannot save which themes were checked", "error", e)
+		}
+	}
+	saved := time.Now()
 	checked := map[string]bool{}
 	for _, rec := range store.Records() {
 		if rec.LibraryID != library || rec.Status == engine.Failed {
@@ -1379,6 +1388,12 @@ func (s *Server) maintain(r *run, src *source, library string) {
 			checked[rec.LocalPath] = true
 			if _, e := store.Check(r.ctx, rec.Destination); e != nil {
 				report.Errors = append(report.Errors, e.Error())
+			}
+			// Reading many themes in full can take hours, and the plugin may
+			// be stopped meanwhile.
+			if time.Since(saved) >= stampSaveEvery {
+				saveStamps()
+				saved = time.Now()
 			}
 		}
 		switch {
@@ -1395,10 +1410,7 @@ func (s *Server) maintain(r *run, src *source, library string) {
 			}
 		}
 	}
-	if e := store.SaveStamps(); e != nil {
-		// The themes are fine; the next run only reads them in full again.
-		s.log.Warn("cannot save which themes were checked", "error", e)
-	}
+	saveStamps()
 	s.checkDiscovery(r, src, library)
 }
 

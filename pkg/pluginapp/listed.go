@@ -30,6 +30,7 @@ func (s *Server) processLibrary(r *run, inv *siloapi.Inventory, general, anime *
 	lib := inv.Library
 	read := r.api.ReadListed(r.ctx, inv)
 	listed := len(inv.Listed) > 0
+	inv.Index()
 	if anime != nil {
 		s.planAnime(r, *inv, general, anime)
 	}
@@ -64,6 +65,8 @@ func (s *Server) processLibrary(r *run, inv *siloapi.Inventory, general, anime *
 					return err
 				}
 			}
+			// A read that found other files made a new list of them.
+			inv.Reindex()
 		}
 		if listed {
 			at := slices.IndexFunc(inv.Items, func(v siloapi.Item) bool { return v.ID == item.ID })
@@ -87,10 +90,7 @@ func (s *Server) processLibrary(r *run, inv *siloapi.Inventory, general, anime *
 // inventory, as in a run without the listing.
 func sharing(inv siloapi.Inventory, item siloapi.Item) []siloapi.Item {
 	var folders []string
-	for _, f := range inv.Files {
-		if f.ItemID != item.ID {
-			continue
-		}
+	for _, f := range inv.ItemFiles(item.ID) {
 		for _, root := range inv.Library.Paths {
 			root = strings.TrimSuffix(root, "/") + "/"
 			if rel, ok := strings.CutPrefix(f.Path, root); ok {
@@ -101,9 +101,11 @@ func sharing(inv siloapi.Inventory, item siloapi.Item) []siloapi.Item {
 		}
 	}
 	ids := map[string]bool{}
-	for _, f := range inv.Files {
-		if f.ItemID != item.ID && inv.Listed[f.ItemID] && slices.ContainsFunc(folders, func(dir string) bool { return strings.HasPrefix(f.Path, dir) }) {
-			ids[f.ItemID] = true
+	for _, dir := range folders {
+		for _, f := range inv.FilesWithin(dir) {
+			if f.ItemID != item.ID && inv.Listed[f.ItemID] {
+				ids[f.ItemID] = true
+			}
 		}
 	}
 	if len(ids) == 0 {

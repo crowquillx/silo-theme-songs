@@ -75,6 +75,39 @@ func TestListNew(t *testing.T) {
 	}
 }
 
+// Some items leave a library without being counted as missing. One can hide an
+// old item that returned, but not for more than maxShortListings listings.
+func TestShortListingsEndInAWholeOne(t *testing.T) {
+	silo := newFakeSilo(t, "movies")
+	ids := silo.listOnly(450)
+	cfg := Config{StateDir: t.TempDir()}
+	if err := writeSchedule(cfg.StateDir, schedule{Version: 1, Known: map[string][]string{"lib": append(without(ids, "m3"), "gone")}, Listed: map[string]listed{"lib": {}}}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; ; i++ {
+		saved, err := readSchedule(cfg.StateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := listNewFrom(t, silo, saved)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := recordListing(cfg, map[string]listed{"lib": got}); err != nil {
+			t.Fatal(err)
+		}
+		if slices.Contains(got.Unread, "m3") {
+			if i != maxShortListings+1 || got.Short != 0 || !slices.Equal(got.Gone, []string{"gone"}) {
+				t.Fatalf("listing %d: %+v", i, got)
+			}
+			return
+		}
+		if i > maxShortListings || got.Short != i {
+			t.Fatalf("listing %d missed the item: %+v", i, got)
+		}
+	}
+}
+
 func listNewFrom(t *testing.T, silo *fakeSilo, saved schedule) (listed, error) {
 	t.Helper()
 	api, err := siloapi.New(silo.URL, "fixture-secret", "primary")
@@ -419,9 +452,9 @@ func TestFailedListingRetriesEnd(t *testing.T) {
 	eventually(t, "the listing was not retried", func() bool {
 		s.mu.RLock()
 		defer s.mu.RUnlock()
-		return s.lookRetries == maxLookRetries && !s.looking
+		return s.lookRetries == len(lookRetryWaits) && !s.looking
 	})
-	time.Sleep(150 * time.Millisecond) // the last retry waits 40 ms
+	time.Sleep(150 * time.Millisecond) // the last retry waits 10 ms
 	n := silo.apiCalls.Load()
 	time.Sleep(200 * time.Millisecond)
 	if more := silo.apiCalls.Load() - n; more != 0 {

@@ -90,6 +90,8 @@ type Inventory struct {
 	// Listed holds the items known only from Silo's catalog listing. Nothing
 	// may be written for them; see ListedInventory.
 	Listed map[string]bool
+
+	index *fileIndex // set by Index
 }
 
 // Unread is an item a library read had to leave out.

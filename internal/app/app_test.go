@@ -119,7 +119,7 @@ func movie(id int) pluginapp.Target {
 func run(t *testing.T, d *fakeDB, cfg pluginapp.Config, full bool, ids ...int) map[int]string {
 	t.Helper()
 	a := start(t, d, cfg)
-	a.BeginRun(full)
+	a.BeginRun(full, false)
 	out := map[int]string{}
 	for _, id := range ids {
 		c, err := a.Select(context.Background(), movie(id))
@@ -380,7 +380,7 @@ func TestOutageStopsLookupsAndUsesSavedLinks(t *testing.T) {
 func TestShortOutageLosesOnlyFailedLookups(t *testing.T) {
 	d, cfg := newFakeDB(t), config(t)
 	a := start(t, d, cfg)
-	a.BeginRun(true)
+	a.BeginRun(true, false)
 	for id := 1; id <= 100; id++ {
 		down := id == 10 || id == 11 || id == 60
 		d.set(func() { d.drop = down })
@@ -393,7 +393,7 @@ func TestShortOutageLosesOnlyFailedLookups(t *testing.T) {
 	}
 	// A cancelled run does not wait.
 	d.set(func() { d.drop = true })
-	a.BeginRun(true)
+	a.BeginRun(true, false)
 	a.resolver.DB.ProbeDelay = time.Hour
 	a.Select(context.Background(), movie(101))
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
@@ -409,7 +409,7 @@ func TestLongOutageIsBoundedAndEnds(t *testing.T) {
 	d, cfg := newFakeDB(t), config(t)
 	a := start(t, d, cfg)
 	a.resolver.DB.ProbeDelay = 10 * time.Millisecond
-	a.BeginRun(true)
+	a.BeginRun(true, false)
 	d.set(func() { d.drop = true })
 	began := time.Now()
 	for id := 1; id <= 500; id++ {
@@ -477,7 +477,7 @@ func TestLinkIsCurrentWhenDownloaded(t *testing.T) {
 	run(t, d, cfg, true, ids...)
 	confirm := func(id int) (string, error) {
 		a := start(t, d, cfg)
-		a.BeginRun(true)
+		a.BeginRun(true, false)
 		c, err := a.Select(context.Background(), movie(id))
 		if err != nil {
 			t.Fatal(err)
@@ -536,4 +536,39 @@ func TestFullRunReadsAnIndexThatIsHoursOld(t *testing.T) {
 		t.Fatalf("full run: %v", got)
 	}
 	d.expect(t, 40, 1)
+}
+
+// Someone who just added a theme to ThemerrDB expects Download now to find it.
+func TestFreshRunReadsAnIndexThatIsMinutesOld(t *testing.T) {
+	d, cfg := newFakeDB(t), config(t)
+	ids := span(601, 660)
+	run(t, d, cfg, true, ids...)
+	d.set(func() { d.themes[601] = link(601) })
+	fresh := func(wait time.Duration) error {
+		t.Helper()
+		elapse(t, cfg, wait)
+		a := start(t, d, cfg)
+		a.BeginRun(true, true)
+		var err error
+		for _, id := range ids {
+			if _, e := a.Select(context.Background(), movie(id)); id == 601 {
+				err = e
+			}
+		}
+		if e := a.EndRun(true); e != nil {
+			t.Fatal(e)
+		}
+		return err
+	}
+	if err := fresh(time.Minute); !provider.IsCode(err, provider.Absent) {
+		t.Fatalf("index a minute old: %v", err)
+	}
+	d.expect(t, 0, 0)
+	if got := run(t, d, cfg, true, ids...); got[601] != "absent" {
+		t.Fatalf("daily run: %v", got)
+	}
+	if err := fresh(10 * time.Minute); err != nil {
+		t.Fatalf("index minutes old: %v", err)
+	}
+	d.expect(t, 1, 1)
 }

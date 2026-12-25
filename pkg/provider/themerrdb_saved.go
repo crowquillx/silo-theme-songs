@@ -42,6 +42,9 @@ const (
 	dayAge = 22 * time.Hour
 	// runAge matches the default PositiveTTL.
 	runAge = 6 * time.Hour
+	// freshAge lets a run someone starts reuse the index of the one before,
+	// such as a preview.
+	freshAge = 5 * time.Minute
 
 	// indexDue is how many IDs without a saved URL a run must have before it
 	// reads the index, which is as large as about this many single answers.
@@ -92,6 +95,7 @@ type savedAnswers struct {
 
 	// The rest belongs to the current run.
 	full       bool
+	fresh      bool
 	due        map[Kind]int
 	indexTries map[Kind]int
 	// probeAt is set while ThemerrDB does not answer or asks for a pause.
@@ -114,12 +118,13 @@ func age(unix int64) time.Duration {
 }
 
 // BeginRun starts a run. full marks one over every item, whose number of
-// unknown IDs tells the next one whether to read the index at once.
-func (d *ThemerrDB) BeginRun(full bool) {
+// unknown IDs tells the next one whether to read the index at once. fresh
+// marks a run someone started and expects to find a theme just added.
+func (d *ThemerrDB) BeginRun(full, fresh bool) {
 	s := &d.saved
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.full, s.due, s.indexTries = full, nil, nil
+	s.full, s.fresh, s.due, s.indexTries = full, fresh, nil, nil
 	s.probeAt, s.failures, s.waited, s.missed = time.Time{}, 0, 0, false
 }
 
@@ -333,7 +338,11 @@ func (d *ThemerrDB) readIndex(ctx context.Context, kind Kind) bool {
 	current := age(idx.Fetched) < dayAge
 	// A full run does not rely on the index another run read long before it,
 	// or a new theme could stay hidden from two daily runs.
-	if age(idx.Fetched) < runAge || current && !s.full {
+	usable := runAge
+	if s.fresh {
+		usable = freshAge
+	}
+	if age(idx.Fetched) < usable || current && !s.full {
 		return true
 	}
 	if many := s.due[kind] > indexDue || s.full && idx.Due >= indexDue; !many {
