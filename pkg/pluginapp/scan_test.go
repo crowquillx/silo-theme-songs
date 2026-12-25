@@ -124,3 +124,92 @@ func TestUnknownSymlinkInSeriesDefersEverySeason(t *testing.T) {
 		t.Fatalf("after removing the symlink: %+v", r)
 	}
 }
+
+// Removing a theme needs the same fresh proof as publishing one: the scan the
+// seasons share can be older than a change to the folder.
+func TestFolderChangedAfterScanKeepsThemes(t *testing.T) {
+	for _, change := range []bool{false, true} {
+		ctx := context.Background()
+		silo := newFakeSilo(t, "series")
+		show := silo.addSeries("series:1", "Show", "100")
+		season := silo.addSeason(show, 2)
+		both := []Candidate{{ID: "op1", Title: "OP1", Extension: "ogg"}, {ID: "ed1", Title: "ED1", Extension: "ogg"}}
+		anime := &fakeProvider{claims: map[string]bool{"series:1": true}, candidates: both, staged: stagedAudio(t)}
+		s, cfg := newTestServer(t, silo, &fakeProvider{}, anime)
+		cfg.Redownload = ptr(true)
+		if err := s.ConfigureLocal(ctx, cfg); err != nil {
+			t.Fatal(err)
+		}
+		if r := s.Execute(ctx, "sync", nil); r.Downloaded != 4 {
+			t.Fatalf("first run: %+v", r)
+		}
+		// Season 1 is scanned and keeps both. Season 2 then selects one.
+		anime.onSelect = func(target Target) {
+			if target.Season == nil || target.Season.Number != 2 {
+				return
+			}
+			anime.candidates = both[:1]
+			if change {
+				if err := os.WriteFile(filepath.Join(show.dir, "new.mkv"), nil, 0644); err != nil {
+					t.Error(err)
+				}
+			}
+		}
+		r := s.Execute(ctx, "sync", nil)
+		files := themeFiles(t, season)
+		if !change {
+			if len(files) != 1 || !hasAction(r.Rows, "removed") {
+				t.Fatalf("not removed from an unchanged folder: %v %+v", files, r.Rows)
+			}
+			continue
+		}
+		refused := false
+		for _, row := range r.Rows {
+			refused = refused || row.Action == "refused" && row.Season == 2 && strings.Contains(row.Reason, "unknown video beneath media owner")
+		}
+		if len(files) != 2 || hasAction(r.Rows, "removed") || !refused {
+			t.Fatalf("removed from a changed folder: %v %+v", files, r.Rows)
+		}
+	}
+}
+
+// An episode symlink that appears after the library was read is read again
+// from Silo, and removal is proved with that newer file list.
+func TestRemovalUsesFilesReadAgain(t *testing.T) {
+	ctx := context.Background()
+	silo := newFakeSilo(t, "series")
+	show := silo.addSeries("series:1", "Show", "100")
+	season := filepath.Join(show.dir, "Season 01")
+	both := []Candidate{{ID: "op1", Title: "OP1", Extension: "ogg"}, {ID: "ed1", Title: "ED1", Extension: "ogg"}}
+	anime := &fakeProvider{claims: map[string]bool{"series:1": true}, candidates: both, staged: stagedAudio(t)}
+	s, cfg := newTestServer(t, silo, &fakeProvider{}, anime)
+	cfg.Redownload = ptr(true)
+	if err := s.ConfigureLocal(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if r := s.Execute(ctx, "sync", nil); r.Downloaded != 2 {
+		t.Fatalf("first run: %+v", r)
+	}
+	target, link := filepath.Join(t.TempDir(), "e2.mkv"), filepath.Join(season, "e2.mkv")
+	if err := os.WriteFile(target, []byte("video"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	reads := 0
+	silo.served = func(path string) {
+		// The last request of reading the item.
+		if path != "/catalog/series/series:1/seasons/1/episodes" {
+			return
+		}
+		if reads++; reads == 1 {
+			if err := os.Symlink(target, link); err != nil {
+				t.Error(err)
+			}
+			show.videos = append(show.videos, fakeVideo{id: "series:1-e2", path: link, season: 1, episode: 2})
+		}
+	}
+	anime.candidates = both[:1]
+	r := s.Execute(ctx, "sync", nil)
+	if files := themeFiles(t, season); reads < 2 || len(files) != 1 || !hasAction(r.Rows, "removed") {
+		t.Fatalf("%d reads, %v: %+v", reads, files, r)
+	}
+}

@@ -1007,6 +1007,7 @@ func (s *Server) processTarget(r *run, src *source, scan *destinations.Scan, inv
 		sn = target.Season.Number
 	}
 	row := Row{Item: item.Title, ItemID: item.ID, Season: sn}
+	current, currentSeason := inv, target.Season // as last read from Silo
 	resolve := func() ([]destinations.Destination, bool) {
 		dests, err := scan.Resolve(target.Season)
 		var link *destinations.UnknownSymlinkError
@@ -1019,6 +1020,7 @@ func (s *Server) processTarget(r *run, src *source, scan *destinations.Scan, inv
 			if fresh, season, e := rereadItem(r, inv, item, target.Season); e != nil {
 				s.log.Warn("cannot read item files again", "item", item.Title, "error", e)
 			} else {
+				current, currentSeason = fresh, season
 				dests, err = r.cfg.Policy.Resolve(fresh, item, season)
 			}
 			if errors.As(err, &link) {
@@ -1255,7 +1257,13 @@ func (s *Server) processTarget(r *run, src *source, scan *destinations.Scan, inv
 		if redownload {
 			// After this folder's downloads, so its old themes go only
 			// once their replacements are saved.
-			s.removeMismatched(r, src, scan, item, sn, dest, candidates, profile)
+			s.removeMismatched(r, src, scan, item, sn, dest, candidates, profile, func() error {
+				fresh, err := r.cfg.Policy.Resolve(current, item, currentSeason)
+				if err == nil && !slices.Contains(fresh, dest) {
+					err = errDestinationChanged
+				}
+				return err
+			})
 		}
 	}
 }
@@ -1263,8 +1271,9 @@ func (s *Server) processTarget(r *run, src *source, scan *destinations.Scan, inv
 // removeMismatched removes a folder's managed themes that the settings no
 // longer select, or that were saved with other audio settings. It waits until
 // every selected theme is saved there, so the folder is never left without
-// one. Protected, stale and unconfirmed themes are left alone.
-func (s *Server) removeMismatched(r *run, src *source, scan *destinations.Scan, item siloapi.Item, season int, dest destinations.Destination, candidates []Candidate, profile string) {
+// one. Protected, stale and unconfirmed themes are left alone. prove reads the
+// folder afresh before the first removal, as scan can be out of date.
+func (s *Server) removeMismatched(r *run, src *source, scan *destinations.Scan, item siloapi.Item, season int, dest destinations.Destination, candidates []Candidate, profile string, prove func() error) {
 	records := src.engine.RecordsAt(dest.LocalPath)
 	wanted := map[string]bool{}
 	for _, c := range candidates {
@@ -1278,7 +1287,7 @@ func (s *Server) removeMismatched(r *run, src *source, scan *destinations.Scan, 
 			return
 		}
 	}
-	removed := false
+	proven, removed := false, false
 	for _, rec := range records {
 		if rec.LibraryID != dest.LibraryID || rec.LocalPath != dest.LocalPath || wanted[rec.SourceID] && rec.Audio == profile {
 			continue
@@ -1288,6 +1297,16 @@ func (s *Server) removeMismatched(r *run, src *source, scan *destinations.Scan, 
 		}
 		row := Row{Item: item.Title, ItemID: item.ID, Season: season, Destination: rec.ServerPath, Source: rec.SourceID, Theme: rec.Filename, Action: "would_remove", Reason: "does not match the settings; removed once its replacement is saved"}
 		if !r.preview {
+			if !proven {
+				if err := prove(); err != nil {
+					scan.Reset()
+					s.log.Warn("removal refused", "item", item.Title, "season", season, "error", err)
+					row.Action, row.Reason = "refused", "cannot remove themes that do not match the settings: "+err.Error()
+					r.report.add(row)
+					return
+				}
+				proven = true
+			}
 			err := src.engine.Remove(r.ctx, rec)
 			scan.Reset()
 			if err != nil {
