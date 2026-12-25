@@ -48,13 +48,11 @@ type gitPattern struct {
 // folderRules adds dir's own ignore files to the rules it inherits. skip
 // reports that dir is excluded with everything in it. Only regular files
 // count. An ignore file that exists but cannot be read is an error: guessing
-// what it excludes could hide an unknown video. entries is dir's listing, which
-// saves looking for files that are not there; nil looks for each.
-func folderRules(inherited []ignoreRules, dir string, entries []fs.DirEntry) (rules []ignoreRules, skip bool, err error) {
+// what it excludes could hide an unknown video. .nomedia is always looked
+// for, which also fails in a folder that can be listed but not entered. readDir,
+// if set, then lists dir to save looking for the others where they are absent.
+func folderRules(inherited []ignoreRules, dir string, readDir func(string) ([]fs.DirEntry, error)) (rules []ignoreRules, skip bool, err error) {
 	read := func(name string) (string, bool, error) {
-		if entries != nil && !listed(entries, name) {
-			return "", false, nil
-		}
 		p := filepath.Join(dir, name)
 		st, e := os.Lstat(p)
 		if errors.Is(e, fs.ErrNotExist) {
@@ -75,8 +73,20 @@ func folderRules(inherited []ignoreRules, dir string, entries []fs.DirEntry) (ru
 	if _, ok, e := read(noMediaFile); e != nil || ok {
 		return inherited, ok, e
 	}
+	look := read
+	if readDir != nil {
+		// A folder that cannot be listed can still be excluded.
+		if entries, e := readDir(dir); e == nil {
+			look = func(name string) (string, bool, error) {
+				if !listed(entries, name) {
+					return "", false, nil
+				}
+				return read(name)
+			}
+		}
+	}
 	own := ignoreRules{dir: dir}
-	text, ok, e := read(ignoreFile)
+	text, ok, e := look(ignoreFile)
 	if e != nil {
 		return inherited, false, e
 	}
@@ -85,7 +95,7 @@ func folderRules(inherited []ignoreRules, dir string, entries []fs.DirEntry) (ru
 			return inherited, true, nil
 		}
 	}
-	text, _, e = read(siloIgnoreFile)
+	text, _, e = look(siloIgnoreFile)
 	if e != nil {
 		return inherited, false, e
 	}
@@ -303,7 +313,7 @@ func (s *Scan) ownerRules(libraryRoot, owner string) (rules []ignoreRules, skip 
 	}
 	for i := 0; ; i++ {
 		if i == len(parts) {
-			return s.readRules(rules, dir)
+			return folderRules(rules, dir, s.ReadDir)
 		}
 		// Folders above the owner can hold a whole library, so they are not
 		// listed.

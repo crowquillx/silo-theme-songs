@@ -73,26 +73,6 @@ func (s *Scan) checkLocal(path string) error {
 	return checkLocal(path, s.real)
 }
 
-// readRules lists dir and reads the ignore files it holds. A folder that
-// cannot be listed can still be one that its ignore files exclude, and one
-// that can be listed but not entered refuses every lookup, which looking up
-// "." shows. In both cases each ignore file is looked for. "." comes first
-// because listing a folder makes network mounts ask for its attributes again.
-func (s *Scan) readRules(inherited []ignoreRules, dir string) (rules []ignoreRules, skip bool, err error) {
-	_, enterErr := os.Lstat(dir + "/.")
-	entries, listErr := s.ReadDir(dir)
-	if listErr != nil {
-		if rules, skip, err = folderRules(inherited, dir, nil); err == nil && !skip {
-			err = listErr
-		}
-		return rules, skip, err
-	}
-	if enterErr != nil {
-		entries = nil
-	}
-	return folderRules(inherited, dir, entries)
-}
-
 // checkOwner checks that the media owner root, at local, holds no unknown
 // video or symlink and that its catalog files are there. Every season gets
 // the same answer, so it is kept, but a failed read is tried again.
@@ -148,7 +128,7 @@ func (s *Scan) checkFolder(owner, dir string, rules []ignoreRules, known map[str
 			continue
 		}
 		if d.IsDir() {
-			own, skip, e := s.readRules(rules, path)
+			own, skip, e := folderRules(rules, path, s.ReadDir)
 			if e != nil {
 				return e
 			}
