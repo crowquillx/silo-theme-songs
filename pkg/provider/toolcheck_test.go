@@ -203,3 +203,10 @@ func TestExtractionForgetsToolsThatMayBeBroken(t *testing.T) {
 		})
 	}
 }
+
+func TestToolCheckAcceptsYTDLPRevision(t *testing.T) {
+	path := script(t, t.TempDir(), "yt-dlp", "echo 2026.12.01.1")
+	if version, err := checkTool(context.Background(), path, "yt-dlp", "--version"); err != nil || version != "2026.12.01.1" {
+		t.Fatalf("version=%q err=%v", version, err)
+	}
+}
