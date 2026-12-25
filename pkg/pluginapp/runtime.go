@@ -185,6 +185,8 @@ type Server struct {
 	scanTimer    *time.Timer
 	// looking is set while runNewItems lists libraries.
 	looking bool
+	// lookRetries counts the looks planned since the last one that worked.
+	lookRetries int
 	// keepAlive tells the host the plugin is still working, every
 	// keepAliveEvery while a run lasts; see hostKeepAlive.
 	keepAlive      func(context.Context) error
@@ -706,7 +708,7 @@ func (s *Server) Execute(ctx context.Context, mode string, only map[string][]str
 			}
 		}
 	}
-	read, unread := map[string][]string{}, map[string][]string{}
+	read, state := map[string][]string{}, map[string]listed{}
 	// unwritable marks a run that skipped a library Silo cannot write to.
 	// The fix is a setting outside Silo, so the run does not count as the
 	// day's full run and the next hourly check tries again.
@@ -737,6 +739,8 @@ func (s *Server) Execute(ctx context.Context, mode string, only map[string][]str
 		progress := func(done, total int) {
 			s.setProgress("%s: reading %s, %d of %d items", taskName(mode), lib.Name, done, total)
 		}
+		// Removals reported from here on may be missing from what is read.
+		before, _ := readSchedule(cfg.StateDir)
 		var inv siloapi.Inventory
 		var err error
 		if only != nil {
@@ -758,14 +762,16 @@ func (s *Server) Execute(ctx context.Context, mode string, only map[string][]str
 			report.Errors = append(report.Errors, "Partial run: library "+lib.Name+" could not be read, so none of its items were checked. The next run tries again.")
 			continue
 		}
+		var unread []string
 		if n := len(inv.Unread); n > 0 {
 			report.Partial = true
 			report.Errors = append(report.Errors, fmt.Sprintf("Partial run: %d of %d items in library %s could not be read from Silo and were skipped. The next run tries them again.", n, n+len(inv.Items), lib.Name))
 			for _, u := range inv.Unread {
 				report.add(unreadRow(u))
-				unread[lib.ID] = append(unread[lib.ID], u.ID)
+				unread = append(unread, u.ID)
 			}
 		}
+		state[lib.ID] = listed{Unread: unread, Removals: before.Removals[lib.ID]}
 		ids := make([]string, 0, len(inv.Items))
 		for _, item := range inv.Items {
 			ids = append(ids, item.ID)
@@ -803,7 +809,7 @@ func (s *Server) Execute(ctx context.Context, mode string, only map[string][]str
 		for _, lib := range selected {
 			libIDs = append(libIDs, lib.ID)
 		}
-		if e := recordRun(settings, only == nil, read, unread, libIDs); e != nil {
+		if e := recordRun(settings, only == nil, read, state, libIDs); e != nil {
 			report.Errors = append(report.Errors, "cannot save the run schedule: "+e.Error())
 		}
 	}

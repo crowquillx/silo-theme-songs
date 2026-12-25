@@ -51,6 +51,8 @@ type schedule struct {
 	// listed. Releases before it ignore it and drop it when they save; a
 	// library without it is listed whole.
 	Listed map[string]listed `json:"listed,omitempty"`
+	// Removals counts the scans that reported missing files per library.
+	Removals map[string]int `json:"removals,omitempty"`
 }
 
 // listed is what a listing of a library found beside its known items.
@@ -59,6 +61,10 @@ type listed struct {
 	Unread []string `json:"unread,omitempty"`
 	// Gone holds the known items Silo no longer listed.
 	Gone []string `json:"gone,omitempty"`
+	// Removals is the library's count of such scans before the listing. When
+	// the schedule has counted more since, known items may be gone without
+	// being in Gone, and the next listing is of the whole library.
+	Removals int `json:"removals,omitempty"`
 }
 
 // scheduleMu guards each change of the schedule file, from reading the old
@@ -133,8 +139,9 @@ func writeSchedule(stateDir string, s schedule) error {
 // recordRun saves what a finished download run read. A full run replaces the
 // known items of each library it read; a run for new items adds to them. Items
 // that could not be read are not in read, so the next run for new items tries
-// them again; a full run saves them as unread for it.
-func recordRun(cfg Config, full bool, read, unread map[string][]string, libs []string) error {
+// them again; state says what a full run
+// found of each library beside the items it read.
+func recordRun(cfg Config, full bool, read map[string][]string, state map[string]listed, libs []string) error {
 	scheduleMu.Lock()
 	defer scheduleMu.Unlock()
 	saved, err := readSchedule(cfg.StateDir)
@@ -144,19 +151,19 @@ func recordRun(cfg Config, full bool, read, unread map[string][]string, libs []s
 	if full {
 		saved.LastFullRun = time.Now().UTC()
 		saved.Settings = cfg.fingerprint()
-		known, state := map[string][]string{}, map[string]listed{}
+		known, listings := map[string][]string{}, map[string]listed{}
 		for _, id := range libs {
 			if ids, ok := read[id]; ok {
 				known[id] = ids
-				state[id] = listed{Unread: unread[id]}
+				listings[id] = state[id]
 			} else if ids, ok := saved.Known[id]; ok {
 				known[id] = ids
 				if l, ok := saved.Listed[id]; ok {
-					state[id] = l
+					listings[id] = l
 				}
 			}
 		}
-		saved.Known, saved.Listed = known, state
+		saved.Known, saved.Listed = known, listings
 	} else {
 		for id, ids := range read {
 			seen := map[string]bool{}
@@ -189,7 +196,7 @@ func recordListing(cfg Config, found map[string]listed) error {
 	}
 	changed := false
 	for id, l := range found {
-		if old, ok := saved.Listed[id]; ok && slices.Equal(old.Unread, l.Unread) && slices.Equal(old.Gone, l.Gone) {
+		if old, ok := saved.Listed[id]; ok && slices.Equal(old.Unread, l.Unread) && slices.Equal(old.Gone, l.Gone) && old.Removals == l.Removals {
 			continue
 		}
 		if saved.Listed == nil {
@@ -201,6 +208,21 @@ func recordListing(cfg Config, found map[string]listed) error {
 	if !changed {
 		return nil
 	}
+	return writeSchedule(cfg.StateDir, saved)
+}
+
+// recordRemoval saves that a scan found files missing from a library.
+func recordRemoval(cfg Config, library string) error {
+	scheduleMu.Lock()
+	defer scheduleMu.Unlock()
+	saved, err := readSchedule(cfg.StateDir)
+	if err != nil {
+		return err
+	}
+	if saved.Removals == nil {
+		saved.Removals = map[string]int{}
+	}
+	saved.Removals[library]++
 	return writeSchedule(cfg.StateDir, saved)
 }
 
@@ -275,10 +297,14 @@ func (s *Server) HandleEvent(_ context.Context, req *pluginv1.HandleEventRequest
 	s.activate()
 	switch req.GetEventName() {
 	case eventLibraryChanged, eventScanComplete:
+		id := eventLibrary(req.GetPayload())
+		if id != "" && missingFiles(req.GetPayload()) {
+			s.noteRemoval(id)
+		}
 		if noNewItems(req.GetPayload()) {
 			return &pluginv1.HandleEventResponse{}, nil
 		}
-		if id := eventLibrary(req.GetPayload()); id != "" {
+		if id != "" {
 			s.log.Debug("library scan finished", "library", id, "event", req.GetEventName())
 			s.noteScan(id)
 		}
@@ -310,6 +336,26 @@ func noNewItems(p *structpb.Struct) bool {
 	return ok && v.NumberValue <= 0
 }
 
+// missingFiles reports whether a catalog.library.changed payload says the
+// scan found files missing. An item without files left the library.
+func missingFiles(p *structpb.Struct) bool {
+	return p.GetFields()["missing"].GetNumberValue() > 0
+}
+
+// noteRemoval makes the library's next listing a whole one. It starts none:
+// what is gone matters only once something new is looked for.
+func (s *Server) noteRemoval(library string) {
+	s.mu.RLock()
+	cfg, ok := s.cfg, s.auto && s.general != nil
+	s.mu.RUnlock()
+	if !ok {
+		return
+	}
+	if err := recordRemoval(cfg, library); err != nil {
+		s.log.Warn("cannot save the run schedule after a scan", "error", err)
+	}
+}
+
 func (s *Server) noteScan(library string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -330,22 +376,31 @@ func (s *Server) lookLocked(wait time.Duration) {
 	s.scanTimer = time.AfterFunc(wait, func() { s.runNewItems(ctx) })
 }
 
+// maxLookRetries bounds the looks after failed ones that no scan asked for.
+const maxLookRetries = 3
+
 // lookAgain keeps libraries that could not be listed for a later look: with
-// the one a newer scan already planned, or after a longer wait.
+// the one a newer scan already planned, or after 10 minutes, then 20 and 40.
+// After that they wait for the next scan, or the daily full run.
 func (s *Server) lookAgain(ctx context.Context, libraries map[string]bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(libraries) == 0 || ctx.Err() != nil {
+	if ctx.Err() != nil {
+		return
+	}
+	if len(libraries) == 0 {
+		s.lookRetries = 0
 		return
 	}
 	for id := range libraries {
 		s.scanned[id] = true
 	}
-	wait := 10 * s.scanDelay
 	if s.scanTimer != nil && s.scanTimer.Stop() {
-		wait = s.scanDelay
+		s.lookLocked(s.scanDelay)
+	} else if s.lookRetries < maxLookRetries {
+		s.lookLocked(10 * s.scanDelay << s.lookRetries)
+		s.lookRetries++
 	}
-	s.lookLocked(wait)
 }
 
 // runNewItems starts a run for the items of the scanned libraries that the
@@ -420,6 +475,8 @@ func (s *Server) runNewItems(ctx context.Context) {
 //     exact total;
 //   - it saw every item an earlier listing left unread, which may be old.
 //     Without this, a removed item could make up for one in the total;
+//   - no scan reported missing files since the last listing. An item whose
+//     files return keeps its old date, and a removed item would hide it too;
 //   - the page ends with a known item, so newer items do not continue on the
 //     next page.
 //
@@ -428,6 +485,7 @@ func (s *Server) runNewItems(ctx context.Context) {
 func listNew(ctx context.Context, api *siloapi.Client, lib siloapi.Library, saved schedule) (listed, error) {
 	known := idSet(saved.Known[lib.ID])
 	last, ok := saved.Listed[lib.ID]
+	ok = ok && last.Removals == saved.Removals[lib.ID]
 	unread, gone := idSet(last.Unread), idSet(last.Gone)
 	var ids []string
 	var all bool
@@ -450,7 +508,7 @@ func listNew(ctx context.Context, api *siloapi.Client, lib siloapi.Library, save
 	if err != nil {
 		return listed{}, err
 	}
-	var now listed
+	now := listed{Removals: saved.Removals[lib.ID]}
 	seen := map[string]bool{}
 	for _, id := range ids {
 		if !known[id] && !seen[id] {

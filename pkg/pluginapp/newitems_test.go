@@ -320,3 +320,117 @@ func TestStoppedRunLeavesItemsUnread(t *testing.T) {
 		t.Fatalf("after a full run without the library: %+v", saved)
 	}
 }
+
+func changeEvent(s *Server, added, missing int) {
+	payload, _ := structpb.NewStruct(map[string]any{"library_id": "lib", "reason": "scan", "new": added, "missing": missing})
+	s.HandleEvent(context.Background(), &pluginv1.HandleEventRequest{EventName: eventLibraryChanged, Payload: payload})
+}
+
+// Silo gives an item whose files return its old date. When another item left
+// the library, the numbers add up without it, so a scan that reported missing
+// files makes the next listing a whole one, also after a restart.
+func TestRemovalDoesNotHideReturnedItem(t *testing.T) {
+	silo := newFakeSilo(t, "movies")
+	silo.addMovie("movie:returned", "Returned")
+	ids := silo.listOnly(150)
+	s, cfg := newItemServer(t, silo, &fakeProvider{staged: stagedAudio(t)}, append(ids, "gone"), listed{})
+	changeEvent(s, 0, 1)
+	time.Sleep(30 * time.Millisecond)
+	if n := silo.apiCalls.Load(); n != 0 {
+		t.Fatalf("%d requests for a removal alone", n)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	p := &fakeProvider{staged: stagedAudio(t)}
+	s, _ = newTestServer(t, silo, p, nil)
+	s.auto, s.startDelay, s.scanDelay = true, time.Hour, 5*time.Millisecond
+	if err := s.ConfigureLocal(context.Background(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	silo.addMovie("movie:new", "New")
+	changeEvent(s, 1, 0)
+	eventually(t, "the new item was not found", func() bool { return knows(cfg, "movie:new") })
+	if !knows(cfg, "movie:returned") {
+		t.Fatal("the removal hid the item that returned")
+	}
+	saved, _ := readSchedule(cfg.StateDir)
+	if l := saved.Listed["lib"]; !slices.Equal(l.Gone, []string{"gone"}) || l.Removals != saved.Removals["lib"] {
+		t.Fatalf("after the whole listing: %+v of %v removals", l, saved.Removals)
+	}
+	// The next listing stops early again.
+	eventually(t, "the run did not end", func() bool {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		return len(s.jobs) == 0
+	})
+	before := silo.catalogPages()
+	silo.addMovie("movie:newer", "Newer")
+	changeEvent(s, 1, 0)
+	eventually(t, "the newer item was not found", func() bool { return knows(cfg, "movie:newer") })
+	if n := silo.catalogPages() - before; n != 1 {
+		t.Fatalf("%d pages for the next new item", n)
+	}
+}
+
+// A removal reported while a run or listing reads the library may be missing
+// from what it read, so it still counts afterwards.
+func TestRemovalDuringReadStillCounts(t *testing.T) {
+	ctx := context.Background()
+	silo := newFakeSilo(t, "movies")
+	silo.addMovie("movie:1", "First")
+	s, cfg := newTestServer(t, silo, &fakeProvider{staged: stagedAudio(t)}, nil)
+	s.auto, s.startDelay, s.scanDelay = true, time.Hour, time.Hour
+	if err := s.ConfigureLocal(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	silo.served = func(path string) {
+		if path == "/catalog" {
+			changeEvent(s, 0, 1)
+		}
+	}
+	stale := func(what string) {
+		t.Helper()
+		saved, err := readSchedule(cfg.StateDir)
+		if l, ok := saved.Listed["lib"]; err != nil || !ok || l.Removals >= saved.Removals["lib"] {
+			t.Fatalf("%s forgot the removal: %+v, %v", what, saved, err)
+		}
+	}
+	s.Execute(ctx, "sync", nil)
+	stale("full run")
+	s.mu.Lock()
+	s.scanned["lib"] = true
+	s.mu.Unlock()
+	s.runNewItems(ctx)
+	stale("listing")
+}
+
+// A listing that keeps failing is not repeated forever. The next scan still
+// asks for it.
+func TestFailedListingRetriesEnd(t *testing.T) {
+	silo := newFakeSilo(t, "movies")
+	silo.failed = "/catalog"
+	s, cfg := newItemServer(t, silo, &fakeProvider{staged: stagedAudio(t)}, nil, listed{})
+	s.mu.Lock()
+	s.scanDelay = time.Millisecond
+	s.mu.Unlock()
+	scanEvent(s)
+	eventually(t, "the listing was not retried", func() bool {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		return s.lookRetries == maxLookRetries && !s.looking
+	})
+	time.Sleep(150 * time.Millisecond) // the last retry waits 40 ms
+	n := silo.apiCalls.Load()
+	time.Sleep(200 * time.Millisecond)
+	if more := silo.apiCalls.Load() - n; more != 0 {
+		t.Fatalf("%d requests after the last retry", more)
+	}
+	silo.mu.Lock()
+	silo.failed = ""
+	silo.mu.Unlock()
+	silo.addMovie("movie:new", "New")
+	scanEvent(s)
+	eventually(t, "the next scan was ignored", func() bool { return knows(cfg, "movie:new") })
+}
