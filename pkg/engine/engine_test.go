@@ -493,3 +493,23 @@ func TestRecoverContinuesPastUnusableFolders(t *testing.T) {
 		t.Fatalf("recovered %d, records %v, want %v", count, got, want)
 	}
 }
+
+func TestStaleLeavesOutRecordsWithoutAFile(t *testing.T) {
+	for _, status := range []Status{Failed, Pending} {
+		d, stage, stateDir := fixture(t)
+		e := openEngine(t, stateDir, "general")
+		r := publish(t, e, d, stage)
+		r.Filename, r.Status = "general-themerrdb-9-other.mp3", status
+		e.state.Records = append(e.state.Records, r)
+		e.reindex()
+		if err := e.MarkStale(d); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := e.Restore(context.Background(), d); err != nil || n != 1 {
+			t.Fatalf("restored %d, %v", n, err)
+		}
+		if got := e.Records(); got[0].Status != Published || got[1].Status != status {
+			t.Fatalf("%s record: %+v", status, got)
+		}
+	}
+}

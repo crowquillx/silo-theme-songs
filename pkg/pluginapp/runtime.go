@@ -1504,7 +1504,7 @@ func (s *Server) maintain(r *run, src *source, lib siloapi.Library) {
 					report.Errors = append(report.Errors, e.Error())
 				}
 			}
-		case rec.Destination.Fallback && rec.Status != engine.Protected:
+		case rec.Destination.Fallback && rec.Status != engine.Protected && rec.Status != engine.Pending:
 			if e := revalidate(r.ctx, r.api, r.cfg, rec.Destination); e != nil {
 				recordRevalidationFailure(report, store, rec, e)
 			}

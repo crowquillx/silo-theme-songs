@@ -94,6 +94,8 @@ func (e *Engine) MarkDiscovered(dest destinations.Destination, filename, observe
 	return r, nil
 }
 
+// MarkStale freezes an owner's themes. Failed and pending records are left
+// out: they may have no file, and restoring them would protect the folder.
 func (e *Engine) MarkStale(dest destinations.Destination) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -102,7 +104,7 @@ func (e *Engine) MarkStale(dest destinations.Destination) error {
 	}
 	changed := false
 	for i, r := range e.state.Records {
-		if r.LibraryID == dest.LibraryID && r.LocalPath == dest.LocalPath && r.OwnerID == dest.OwnerID && r.Status != Protected && r.Status != Removing {
+		if r.LibraryID == dest.LibraryID && r.LocalPath == dest.LocalPath && r.OwnerID == dest.OwnerID && r.Status != Protected && r.Status != Removing && r.Status != Failed && r.Status != Pending {
 			r.Status = Stale
 			r.Updated = time.Now().UTC()
 			e.state.Records[i] = r
