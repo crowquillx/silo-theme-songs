@@ -413,6 +413,11 @@ func (e *Engine) PublishAudio(ctx context.Context, dest destinations.Destination
 			continue
 		}
 		if r.OwnerID != dest.OwnerID || r.LibraryID != dest.LibraryID {
+			if r.Status == Failed {
+				// It has no file here, and the marker names no other owner. A
+				// title deleted and added again under a new ID leaves this.
+				continue
+			}
 			return Record{}, errors.New("owner claimed by another catalog item")
 		}
 		switch r.Status {
