@@ -667,7 +667,13 @@ func (s *Server) Execute(ctx context.Context, mode string, only map[string][]str
 		s.log.Warn("profile limits unavailable", "error", e)
 	} else if ok {
 		// The listing also has the files such a profile may not play.
-		r.listing = limits.MaxPlaybackQuality == ""
+		if only == nil && limits.MaxPlaybackQuality == "" {
+			if e := api.CanList(ctx); e != nil {
+				s.log.Info("not using Silo's catalog listing; reading each item instead", "reason", e)
+			} else {
+				r.listing = true
+			}
+		}
 		if limits.Any() {
 			report.notice(profileLimitsNotice(limits))
 		}
@@ -718,6 +724,10 @@ func (s *Server) Execute(ctx context.Context, mode string, only map[string][]str
 	// The fix is a setting outside Silo, so the run does not count as the
 	// day's full run and the next hourly check tries again.
 	unwritable := false
+	// unfinished marks a run that gave up on a library between its items. It
+	// does not count as the day's full run either, so that the items it did
+	// not reach wait an hour instead of a day.
+	unfinished := false
 	for _, lib := range selected {
 		if only != nil && only[lib.ID] == nil {
 			continue
@@ -778,6 +788,8 @@ func (s *Server) Execute(ctx context.Context, mode string, only map[string][]str
 			checked := "none of its items were checked"
 			if listed {
 				checked = "the rest of its items were not checked"
+				unfinished = true
+				reportUnread(&report, inv, row, problem)
 			}
 			report.Rows = slices.Insert(report.Rows, row, Row{Item: lib.Name, Action: "refused", Reason: err.Error()})
 			report.Partial = true
@@ -801,7 +813,7 @@ func (s *Server) Execute(ctx context.Context, mode string, only map[string][]str
 			}
 		}
 	}
-	if mode == "sync" && report.State != "prerequisite_failed" && !(unwritable && only == nil) {
+	if mode == "sync" && report.State != "prerequisite_failed" && !((unwritable || unfinished) && only == nil) {
 		var libIDs []string
 		for _, lib := range selected {
 			libIDs = append(libIDs, lib.ID)

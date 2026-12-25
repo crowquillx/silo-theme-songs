@@ -199,6 +199,33 @@ func (c *Client) ProfileLimits(ctx context.Context) (limits ProfileLimits, ok bo
 	return ProfileLimits{}, false, nil
 }
 
+// accountQuality returns the playback quality limit of the API key's account,
+// from the account itself or its access group. Like a profile's own limit it
+// hides files, but GET /profiles does not show it.
+func (c *Client) accountQuality(ctx context.Context) (string, error) {
+	var me struct {
+		ID string `json:"id"`
+	}
+	if e := c.get(ctx, "/account/me", nil, &me); e != nil {
+		return "", e
+	}
+	var account struct {
+		ID     string `json:"id"`
+		Policy *struct {
+			MaxQuality *string `json:"max_playback_quality"`
+		} `json:"effective_policy"`
+	}
+	if me.ID != "" {
+		if e := c.get(ctx, "/admin/users/"+url.PathEscape(me.ID), nil, &account); e != nil {
+			return "", e
+		}
+	}
+	if me.ID == "" || account.ID != me.ID || account.Policy == nil || account.Policy.MaxQuality == nil {
+		return "", errors.New("Silo does not show the playback quality limit of the API key's account")
+	}
+	return *account.Policy.MaxQuality, nil
+}
+
 func (c *Client) get(ctx context.Context, route string, q url.Values, out any) error {
 	profile, e := c.profileID(ctx)
 	if e != nil {
@@ -243,7 +270,10 @@ type RequestError struct {
 	// have: a timeout, a broken connection or an HTTP 5xx answer. Rate limits
 	// are not included, as they concern every request.
 	Transient bool
-	Err       error
+	// Status is the HTTP status of the answer, 0 without one. It is also 429
+	// for a request held back because of an earlier rate limit.
+	Status int
+	Err    error
 }
 
 func (e *RequestError) Error() string { return "GET " + e.Endpoint + ": " + e.Err.Error() }
@@ -294,14 +324,14 @@ func (c *Client) attempt(ctx context.Context, u *url.URL, profile string, out an
 			return c.timedOut(), true
 		}
 		if errors.Is(e, ratelimit.ErrDeferred) {
-			return &RequestError{Err: errors.New("Silo read rate limit exceeds remaining request budget; retry later")}, false
+			return &RequestError{Status: http.StatusTooManyRequests, Err: errors.New("Silo read rate limit exceeds remaining request budget; retry later")}, false
 		}
 		return &RequestError{Transient: true, Err: errors.New("Silo request failed")}, true
 	}
 	defer resp.Body.Close()
 	if code := resp.StatusCode; code != http.StatusOK {
 		retry = code == http.StatusTooManyRequests || code == http.StatusBadGateway || code == http.StatusServiceUnavailable || code == http.StatusGatewayTimeout
-		return &RequestError{Transient: code >= 500, Err: fmt.Errorf("Silo read returned HTTP %d", code)}, retry
+		return &RequestError{Transient: code >= 500, Status: code, Err: fmt.Errorf("Silo read returned HTTP %d", code)}, retry
 	}
 	b, e := io.ReadAll(io.LimitReader(resp.Body, 16<<20+1))
 	if e != nil {

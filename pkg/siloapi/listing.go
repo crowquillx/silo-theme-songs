@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
 	"net/url"
 	"path/filepath"
 	"slices"
@@ -28,6 +30,30 @@ type listedItem struct {
 	} `json:"versions"`
 }
 
+// CanList returns nil when libraries can be read with ListedInventory: this
+// Silo lists its catalog with file paths, and the API key's account has no
+// playback quality limit. The listing also has the files above such a limit,
+// which the other reads leave out.
+func (c *Client) CanList(ctx context.Context) error {
+	var can struct {
+		FilePaths bool `json:"item_file_paths"`
+	}
+	if e := c.get(ctx, "/admin/catalog/capabilities", nil, &can); e != nil {
+		return e
+	}
+	if !can.FilePaths {
+		return ErrNoListing
+	}
+	limit, e := c.accountQuality(ctx)
+	if e != nil {
+		return e
+	}
+	if limit != "" {
+		return errors.New("the API key's account has a playback quality limit")
+	}
+	return nil
+}
+
 // ListedInventory reads a library through Silo's administrator listing, 200
 // movies, series and episodes at a time, instead of several requests an item.
 // Its items are the ones /catalog shows the profile, in title order.
@@ -38,20 +64,12 @@ type listedItem struct {
 // anything else needs ReadListed first. An item the listing contradicts itself
 // about has a refusal, and one it lacks has no files.
 //
-// The caller reads the library with InventoryProgress after any error.
+// The caller checks CanList first, and reads the library with
+// InventoryProgress after any error.
 func (c *Client) ListedInventory(ctx context.Context, lib Library, progress func(done, total int)) (Inventory, error) {
 	inv := newInventory(lib)
 	if !Eligible(lib) {
 		return inv, errors.New("unsupported library kind")
-	}
-	var can struct {
-		FilePaths bool `json:"item_file_paths"`
-	}
-	if e := c.get(ctx, "/admin/catalog/capabilities", nil, &can); e != nil {
-		return inv, e
-	}
-	if !can.FilePaths {
-		return inv, ErrNoListing
 	}
 	rows, e := pages[Item](ctx, c, "/catalog", url.Values{"library_id": {lib.ID}, "sort": {"title"}}, true)
 	if e != nil {
@@ -151,17 +169,43 @@ func (c *Client) ListedInventory(ctx context.Context, lib Library, progress func
 }
 
 // ReadListed returns a function that reads one item of a listed inventory in
-// full and replaces what the listing said about it. Failures are handled as in
-// InventoryProgress: an item that fails for a transient reason moves to
-// Unread, and an error ends the library read.
+// full and replaces what the listing said about it. These reads are spread over
+// a run that may take hours, so an item that fails for any reason of its own,
+// such as having left the library since, moves to Unread. An error means Silo
+// limits requests or that too many reads in a row failed, and ends the library.
+//
+// For the same reason, nothing compares the files of one read with another's. A
+// file that moved between items stays with both, so its folder is refused.
 func (c *Client) ReadListed(ctx context.Context, inv *Inventory) func(Item) error {
-	full := newInventory(inv.Library)
-	read := c.itemReader(ctx, &full)
+	inRow := 0
 	return func(item Item) error {
-		full.Items, full.Files, full.Unread = nil, nil, nil
-		if e := read(item.ID, item.Title); e != nil {
-			return e
+		full := newInventory(inv.Library)
+		e := c.addItem(ctx, &full, item.ID, map[string]bool{})
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
+		if e != nil {
+			var failed *RequestError
+			switch {
+			case !errors.As(e, &failed):
+				failed = &RequestError{Err: e}
+				inRow = 0
+			case failed.Status == http.StatusTooManyRequests:
+				return e
+			case failed.Status == http.StatusNotFound:
+				failed.Err = errors.New("no longer in Silo as it was when the run started (HTTP 404)")
+			default:
+				inRow++
+			}
+			full = newInventory(inv.Library)
+			full.Unread = []Unread{{ID: item.ID, Title: item.Title, Err: failed}}
+			inv.replace(item.ID, full)
+			if inRow == maxUnreadInRow {
+				return fmt.Errorf("%d items in a row could not be read, the last with: %w", inRow, e)
+			}
+			return nil
+		}
+		inRow = 0
 		inv.replace(item.ID, full)
 		return nil
 	}

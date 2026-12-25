@@ -1,6 +1,7 @@
 package pluginapp
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -46,6 +47,10 @@ type fakeSilo struct {
 	profile map[string]any
 	// failed is a path that answers HTTP 500; a final * stands for any rest.
 	failed string
+	// failStatus is what failed paths answer instead of HTTP 500.
+	failStatus int
+	// accountQuality is the playback quality limit of the key's account.
+	accountQuality string
 	// noListing withdraws the administrator catalog listing.
 	noListing bool
 	// pageSize is the rows in a listing page; 0 means all.
@@ -216,6 +221,23 @@ func (f *fakeSilo) item(id string) *fakeItem {
 	return nil
 }
 
+// remove takes an item out of the catalog, but leaves its files.
+func (f *fakeSilo) remove(id string) {
+	f.items = slices.DeleteFunc(f.items, func(v *fakeItem) bool { return v.id == id })
+	delete(f.owners, id)
+}
+
+// gone reports whether path is about an item Silo does not have.
+func (f *fakeSilo) gone(path string) bool {
+	for _, prefix := range []string{"/catalog/items/", "/catalog/series/", "/admin/items/"} {
+		if rest, ok := strings.CutPrefix(path, prefix); ok {
+			id, _, _ := strings.Cut(rest, "/")
+			return f.item(id) == nil && f.owners[id] == ""
+		}
+	}
+	return false
+}
+
 func (f *fakeSilo) serve(w http.ResponseWriter, r *http.Request) {
 	f.apiCalls.Add(1)
 	// Profiles are listed for the account, without a profile.
@@ -236,7 +258,16 @@ func (f *fakeSilo) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case f.failed != "" && (path == f.failed || strings.HasSuffix(f.failed, "*") && strings.HasPrefix(path, strings.TrimSuffix(f.failed, "*"))):
-		w.WriteHeader(http.StatusInternalServerError)
+		if f.failStatus == http.StatusTooManyRequests {
+			w.Header().Set("Retry-After", "3600")
+		}
+		w.WriteHeader(cmp.Or(f.failStatus, http.StatusInternalServerError))
+	case f.gone(path):
+		http.NotFound(w, r)
+	case path == "/account/me":
+		send(map[string]any{"id": "7", "role": "admin"})
+	case path == "/admin/users/7":
+		send(map[string]any{"id": "7", "max_playback_quality": nil, "effective_policy": map[string]any{"max_playback_quality": f.accountQuality}})
 	case r.Method == http.MethodGet && path == "/profiles":
 		p := map[string]any{"id": "primary", "name": "Main", "is_primary": true, "excluded_tags": []string{}}
 		for k, v := range f.profile {

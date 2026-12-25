@@ -2,7 +2,6 @@ package siloapi
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -12,17 +11,13 @@ import (
 )
 
 // listingServer answers the listing with one JSON array of rows per page.
-func listingServer(t *testing.T, catalog string, pages ...string) (*Client, *int) {
-	requests := 0
+func listingServer(t *testing.T, catalog string, pages ...string) *Client {
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests++
 		if r.Header.Get("X-Profile-Id") != "primary" {
 			t.Errorf("%s sent without the profile", r.URL.Path)
 		}
 		q := r.URL.Query()
 		switch r.URL.Path {
-		case "/api/v2/admin/catalog/capabilities":
-			fmt.Fprintf(w, `{"state":"available","item_file_paths":%t}`, len(pages) > 0)
 		case "/api/v2/catalog":
 			fmt.Fprintf(w, `{"items":[%s],"page":{"has_more":false}}`, catalog)
 		case "/api/v2/admin/catalog/items":
@@ -49,13 +44,13 @@ func listingServer(t *testing.T, catalog string, pages ...string) (*Client, *int
 	if err != nil {
 		t.Fatal(err)
 	}
-	return c, &requests
+	return c
 }
 
 var listedLibrary = Library{ID: "1", Type: "mixed", Paths: []string{"/media"}}
 
 func TestListedInventory(t *testing.T) {
-	c, _ := listingServer(t,
+	c := listingServer(t,
 		`{"content_id":"s1","type":"series","title":"A show","tvdb_id":"7"},{"content_id":"m1","type":"movie","title":"B movie"},{"content_id":"m9","type":"movie","title":"New"}`,
 		// An episode can come before its series, and on another page.
 		`{"content_id":"e1","type":"episode","series_id":"s1","season_number":2,"episode_number":1,"versions":[{"file_id":"10","library_id":"1","file_path":"/media/A/Season 02/e1.mkv"},{"file_id":"3","library_id":"2","file_path":"/other/e1.mkv"}]},
@@ -87,7 +82,7 @@ func TestListedInventory(t *testing.T) {
 }
 
 func TestListedInventoryRefusesDoubtfulItems(t *testing.T) {
-	c, _ := listingServer(t,
+	c := listingServer(t,
 		`{"content_id":"a","type":"movie"},{"content_id":"b","type":"movie"},{"content_id":"c","type":"movie"},{"content_id":"d","type":"series"},{"content_id":"e","type":"movie"},{"content_id":"f","type":"movie"}`,
 		`{"content_id":"a","type":"movie","versions":[{"file_id":"1","library_id":"1","file_path":"/media/A/a.mkv"}]},
 		{"content_id":"b","type":"movie","versions":[{"file_id":"1","library_id":"1","file_path":"/media/B/a.mkv"}]},
@@ -116,19 +111,51 @@ func TestListedInventoryFailures(t *testing.T) {
 		pages   []string
 		want    string
 	}{
-		"no capability":     {movie, nil, "does not offer"},
 		"page fails":        {movie, []string{movie, ""}, "HTTP 500"},
 		"repeated item":     {movie, []string{movie, movie}, "out of order"},
 		"duplicate catalog": {movie + "," + movie, []string{movie}, "duplicate"},
 	} {
-		c, requests := listingServer(t, tc.catalog, tc.pages...)
+		c := listingServer(t, tc.catalog, tc.pages...)
 		_, err := c.ListedInventory(context.Background(), listedLibrary, nil)
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: %v", name, err)
 		}
-		if tc.pages == nil && (*requests != 1 || !errors.Is(err, ErrNoListing)) {
-			t.Errorf("%s: %d requests, %v", name, *requests, err)
+	}
+}
+
+func TestCanList(t *testing.T) {
+	const can, me = `{"item_file_paths":true}`, `{"id":"7"}`
+	for name, tc := range map[string]struct {
+		capability, me, user string // empty answers HTTP 404
+		want                 string // the error, empty for none
+	}{
+		"no limit":         {can, me, `{"id":"7","max_playback_quality":null,"effective_policy":{"max_playback_quality":""}}`, ""},
+		"account limit":    {can, me, `{"id":"7","max_playback_quality":null,"effective_policy":{"max_playback_quality":"1080p"}}`, "has a playback quality limit"},
+		"older Silo":       {"", "", "", "HTTP 404"},
+		"no file paths":    {`{"state":"available"}`, "", "", ErrNoListing.Error()},
+		"no account":       {can, "", "", "HTTP 404"},
+		"no account ID":    {can, `{}`, "", "does not show"},
+		"no user":          {can, me, "", "HTTP 404"},
+		"another user":     {can, me, `{"id":"8","effective_policy":{"max_playback_quality":""}}`, "does not show"},
+		"no policy":        {can, me, `{"id":"7"}`, "does not show"},
+		"no policy limits": {can, me, `{"id":"7","effective_policy":{}}`, "does not show"},
+	} {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body := map[string]string{"/api/v2/admin/catalog/capabilities": tc.capability, "/api/v2/account/me": tc.me, "/api/v2/admin/users/7": tc.user}[r.URL.Path]
+			if body == "" {
+				http.NotFound(w, r)
+				return
+			}
+			fmt.Fprint(w, body)
+		}))
+		c, err := New(s.URL, "key", "primary")
+		if err != nil {
+			t.Fatal(err)
 		}
+		if err = c.CanList(context.Background()); (err == nil) != (tc.want == "") || err != nil && !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: %v", name, err)
+		}
+		s.Close()
 	}
 }
 
