@@ -235,31 +235,28 @@ func (e *Engine) forget(dest destinations.Destination) error {
 // Recover resolves pending intents. A pending file whose content matches
 // becomes published; a missing one becomes a retryable failure. A removal
 // that was interrupted finishes. A record whose file cannot be read stays as
-// it is for the next run, and the others are still resolved.
+// it is for the next run, and no failed folder holds up the others.
 func (e *Engine) Recover(ctx context.Context) (int, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.closed {
 		return 0, errors.New("engine closed")
 	}
-	var unread error
+	var failures []error
 	for i := 0; i < len(e.state.Records); {
 		if e.state.Records[i].Status != Removing {
 			i++
 			continue
 		}
 		if err := ctx.Err(); err != nil {
-			return 0, err
+			return 0, errors.Join(append(failures, err)...)
 		}
 		n := len(e.state.Records)
 		err := e.finishRemoval(ctx, i)
 		if len(e.state.Records) == n {
 			// A changed file is now protected; anything else is retried.
 			if err != nil && e.state.Records[i].Status == Removing {
-				if !ReadFailed(err) {
-					return 0, errors.Join(unread, err)
-				}
-				unread = errors.Join(unread, err)
+				failures = append(failures, err)
 			}
 			i++
 		}
@@ -270,23 +267,22 @@ func (e *Engine) Recover(ctx context.Context) (int, error) {
 			continue
 		}
 		if err := ctx.Err(); err != nil {
-			return count, err
+			return count, errors.Join(append(failures, err)...)
 		}
 		owner, unlock, err := lockOwner(ctx, r.LocalPath)
-		if ReadFailed(err) {
-			unread = errors.Join(unread, err)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			failures = append(failures, err)
 			continue
 		}
-		if err != nil {
-			return count, errors.Join(unread, err)
-		}
-		err = verifyRecord(owner, r)
 		if err == nil {
-			err = requireMarker(owner, e.provider, r.OwnerID)
+			err = verifyRecord(owner, r)
+			if err == nil {
+				err = requireMarker(owner, e.provider, r.OwnerID)
+			}
+			unlock()
 		}
-		unlock()
 		if ReadFailed(err) {
-			unread = errors.Join(unread, err)
+			failures = append(failures, err)
 			continue
 		}
 		if errors.Is(err, os.ErrNotExist) {
@@ -300,10 +296,10 @@ func (e *Engine) Recover(ctx context.Context) (int, error) {
 		r.Updated = time.Now().UTC()
 		e.state.Records[i] = r
 		if saveErr := e.save(); saveErr != nil {
-			return count, saveErr
+			return count, errors.Join(append(failures, saveErr)...)
 		}
 	}
-	return count, unread
+	return count, errors.Join(failures...)
 }
 
 // Restore returns stale records to published once the caller proves the

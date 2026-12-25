@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -457,5 +458,38 @@ func TestOwnerErrorsNameTheFolder(t *testing.T) {
 	_, err = e.Publish(context.Background(), d, "tmdb:123", "general-themerrdb-123-title.mp3", stage, func(context.Context) error { return nil })
 	if err == nil || err.Error() != `owner marker in "`+d.LocalPath+`": invalid owner marker` {
 		t.Fatalf("marker error does not name the folder: %v", err)
+	}
+}
+
+func TestRecoverContinuesPastUnusableFolders(t *testing.T) {
+	d, stage, stateDir := fixture(t)
+	e := openEngine(t, stateDir, "general")
+	at := func(name string) destinations.Destination {
+		o := d
+		o.LocalPath = filepath.Join(filepath.Dir(d.LocalPath), name)
+		return o
+	}
+	gone, linked := at("Gone"), at("Linked")
+	if err := os.Symlink(d.LocalPath, linked.LocalPath); err != nil {
+		t.Fatal(err)
+	}
+	r := publish(t, e, d, stage)
+	record := func(d destinations.Destination, status Status) Record {
+		o := r
+		o.Destination, o.LocalPath, o.Status = d, d.LocalPath, status
+		return o
+	}
+	e.state.Records = []Record{record(linked, Removing), record(gone, Pending), record(linked, Pending), record(d, Pending)}
+	e.reindex()
+	count, err := e.Recover(context.Background())
+	if err == nil || !strings.Contains(err.Error(), linked.LocalPath) || strings.Contains(err.Error(), gone.LocalPath) {
+		t.Fatalf("error = %v", err)
+	}
+	var got []Status
+	for _, r := range e.Records() {
+		got = append(got, r.Status)
+	}
+	if want := []Status{Removing, Failed, Pending, Published}; count != 1 || !slices.Equal(got, want) {
+		t.Fatalf("recovered %d, records %v, want %v", count, got, want)
 	}
 }
