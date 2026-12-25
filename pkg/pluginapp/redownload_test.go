@@ -207,3 +207,28 @@ func TestRedownloadRemovesDeselectedAnimeThemes(t *testing.T) {
 		t.Fatalf("files %v", files)
 	}
 }
+
+// A preview lists a removal only where a real run would save the replacement.
+func TestPreviewKeepsThemeThatWillNotBeReplaced(t *testing.T) {
+	ctx := context.Background()
+	silo := newFakeSilo(t, "movies")
+	movie := silo.addMovie("movie:1", "Movie")
+	s, cfg := newTestServer(t, silo, &fakeProvider{staged: stagedAudio(t)}, nil)
+	cfg.ThemeLoudness = "off"
+	if err := s.ConfigureLocal(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if r := s.Execute(ctx, "sync", nil); r.Downloaded != 1 {
+		t.Fatalf("first run: %+v", r)
+	}
+	if err := os.WriteFile(filepath.Join(movie.dir, "theme.mp3"), []byte("mine"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.ThemeLoudness, cfg.Redownload = "-16", ptr(true)
+	if err := s.ConfigureLocal(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if r := s.Execute(ctx, "preview", nil); !hasAction(r.Rows, "preserved") || hasAction(r.Rows, "would_remove") {
+		t.Fatalf("preview: %+v", r.Rows)
+	}
+}

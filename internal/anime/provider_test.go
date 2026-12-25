@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/crowquillx/silo-theme-songs/internal/mapping"
@@ -172,5 +173,68 @@ func TestShokoFileNamesIdentifySeasons(t *testing.T) {
 	claimed, e := a.Claims(context.Background(), []pluginapp.Target{{Item: item}, season(2, named(1001, 1))})
 	if e != nil || !claimed {
 		t.Fatalf("Claims = %v, %v", claimed, e)
+	}
+}
+
+func TestProvenanceNamesTheMappedAniDBID(t *testing.T) {
+	dir := t.TempDir()
+	writeState(t, dir, map[string]string{"anibridge-v3.json": `{"$meta":{"schema_version":"3"},"tvdb_show:10:s1":{"anidb:1002:R":{"1-12":"1-12"}}}`})
+	p, e := New(pluginapp.Config{StateDir: dir, FFprobe: "ffprobe"})
+	if e != nil {
+		t.Fatal(e)
+	}
+	a := p.(*Adapter)
+	useSaved(a)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"data":{"findAnimeByExternalSite":[{"id":1,"resources":{"nodes":[{"site":"ANIDB","externalId":1001},{"site":"ANIDB","externalId":1002}]},"animethemes":[{"id":5,"type":"OP","sequence":1,"slug":"OP1","animethemeentries":[{"id":6,"videos":{"nodes":[{"id":7,"overlap":"NONE","audio":{"id":7,"link":"https://a.animethemes.moe/op.ogg","basename":"op.ogg","size":100}}]}}]}]}]}}`)
+	}))
+	defer srv.Close()
+	a.themes.BaseURL, a.themes.HTTP = srv.URL, srv.Client()
+	got, e := a.Select(context.Background(), season("10", "", 1))
+	if e != nil || len(got) != 1 || !strings.HasPrefix(got[0].Provenance, "anibridge:") || !strings.HasSuffix(got[0].Provenance, ";anidb:1002;anime:1") {
+		t.Fatalf("candidates %+v, %v", got, e)
+	}
+}
+
+func TestInvalidManualMappingIsReported(t *testing.T) {
+	dir := t.TempDir()
+	writeState(t, dir, map[string]string{"anibridge-v3.json": fallbackFixture})
+	cfg, _ := json.Marshal(ProviderConfig{ManualMappings: map[string][]string{"tvdb_show:1000:s1": {"anidb:42"}, "tvdb_show:1000:s2": {}}})
+	p, e := New(pluginapp.Config{StateDir: dir, FFprobe: "ffprobe", AnimeProvider: cfg})
+	if e != nil {
+		t.Fatal(e)
+	}
+	a := p.(*Adapter)
+	useSaved(a)
+	target := season("1000", "", 1)
+	if claimed, e := a.Claims(context.Background(), []pluginapp.Target{target}); e != nil || !claimed {
+		t.Fatalf("Claims = %v, %v", claimed, e)
+	}
+	if _, e := a.Select(context.Background(), target); e == nil || !strings.Contains(e.Error(), "tvdb_show:1000:s1: invalid manual AniDB ID") {
+		t.Fatalf("error = %v", e)
+	}
+	if got, e := a.Select(context.Background(), season("1000", "", 2)); e != nil || len(got) != 0 {
+		t.Fatalf("season turned off: %+v, %v", got, e)
+	}
+}
+
+func TestTVDBAndTMDBAgreeOnOneAnimeWithSpecials(t *testing.T) {
+	dir := t.TempDir()
+	writeState(t, dir, map[string]string{"anime-lists.xml": `<anime-list>
+ <anime anidbid="1" tvdbid="10" defaulttvdbseason="1" tmdbtv="20" tmdbseason="1"><mapping-list><mapping anidbseason="1" tvdbseason="1" start="1" end="12"/><mapping anidbseason="0" tvdbseason="1">;1-13;</mapping></mapping-list></anime>
+ <anime anidbid="2" tvdbid="11" defaulttvdbseason="1"/>
+ <anime anidbid="3" tmdbtv="21" tmdbseason="1"/>
+ </anime-list>`})
+	p, e := New(pluginapp.Config{StateDir: dir, FFprobe: "ffprobe"})
+	if e != nil {
+		t.Fatal(e)
+	}
+	a := p.(*Adapter)
+	useSaved(a)
+	if got, e := a.resolve(season("10", "20", 1)); e != nil || got.Status != mapping.Resolved {
+		t.Fatalf("one anime: %+v, %v", got, e)
+	}
+	if got, e := a.resolve(season("11", "21", 1)); e != nil || got.Status != mapping.Ambiguous {
+		t.Fatalf("two anime: %+v, %v", got, e)
 	}
 }

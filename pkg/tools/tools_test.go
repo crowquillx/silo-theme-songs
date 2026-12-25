@@ -256,3 +256,19 @@ func TestDenoIsPinned(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestYTDLPReinstallsMissingCurrentRelease(t *testing.T) {
+	f := newFixture(t)
+	f.publish("2026.10.21", ytdlpZip(t, "2026.10.21"))
+	m := f.manager(t.TempDir())
+	path, err := m.YTDLP(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(m.Dir, "yt-dlp")); err != nil {
+		t.Fatal(err)
+	}
+	if again, err := m.YTDLP(context.Background()); err != nil || again != path || run(t, again) != "2026.10.21" {
+		t.Fatalf("reinstall: %q %v", again, err)
+	}
+}

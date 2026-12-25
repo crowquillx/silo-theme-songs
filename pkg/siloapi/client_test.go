@@ -699,3 +699,18 @@ func TestNewestItemIDs(t *testing.T) {
 		}
 	}
 }
+
+func TestLibraryPathsAreNormalized(t *testing.T) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"items":[{"id":"lib","paths":["/media/tv/","/media//anime","/media/movies"]}]}`)
+	}))
+	defer s.Close()
+	c, err := New(s.URL, "key", "primary")
+	if err != nil {
+		t.Fatal(err)
+	}
+	libs, err := c.Libraries(context.Background())
+	if err != nil || len(libs) != 1 || fmt.Sprint(libs[0].Paths) != "[/media/tv /media/anime /media/movies]" {
+		t.Fatalf("libraries %+v, %v", libs, err)
+	}
+}

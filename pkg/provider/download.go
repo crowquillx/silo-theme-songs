@@ -289,7 +289,7 @@ func toolVersion(ctx context.Context, resolved, name, arg string) (string, error
 	}
 	first := strings.TrimSpace(strings.SplitN(string(out), "\n", 2)[0])
 	if name == "yt-dlp" {
-		if !regexp.MustCompile(`^20[0-9]{2}\.[0-9]{2}\.[0-9]{2}$`).MatchString(first) || first < "2025.11.12" {
+		if !regexp.MustCompile(`^20[0-9]{2}\.[0-9]{2}\.[0-9]{2}(\.[0-9]+)?$`).MatchString(first) || first < "2025.11.12" {
 			return "", &Error{MissingTool, name + " version"}
 		}
 		return first, nil

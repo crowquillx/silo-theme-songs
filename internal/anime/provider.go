@@ -460,11 +460,16 @@ func (a *Adapter) resolve(t pluginapp.Target) (mapping.Result, error) {
 		if p.id == "" {
 			continue
 		}
-		if ids, ok := a.config.ManualMappings[mapKey(p.kind, p.id, n)]; ok {
+		key := mapKey(p.kind, p.id, n)
+		if ids, ok := a.config.ManualMappings[key]; ok {
 			if len(ids) == 0 {
 				return mapping.Result{Status: mapping.Missing, Reason: "manual mapping disabled"}, nil
 			}
-			return r.Resolve(mapping.Query{Provider: p.kind, ID: p.id, Season: n, ManualAniDBIDs: ids}), nil
+			got := r.Resolve(mapping.Query{Provider: p.kind, ID: p.id, Season: n, ManualAniDBIDs: ids})
+			if got.Status == mapping.Missing {
+				return mapping.Result{}, fmt.Errorf("manual mapping %s: %s", key, got.Reason)
+			}
+			return got, nil
 		}
 	}
 	results := []mapping.Result{}
@@ -505,16 +510,23 @@ func (a *Adapter) resolve(t pluginapp.Target) (mapping.Result, error) {
 func rank(r mapping.Result) int {
 	return slices.Index([]string{mapping.AnimapName, "anibridge", "anime-lists"}, r.Provenance.Name)
 }
+
+// sameIDs reports whether two answers name the same anime, each with regular or
+// special episodes in both. One answer may know both kinds and the other one.
 func sameIDs(a, b []mapping.Match) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i].AniDBID != b[i].AniDBID || a[i].Scope != b[i].Scope {
-			return false
+	within := func(a, b []mapping.Match) bool {
+		for _, x := range a {
+			if !slices.ContainsFunc(b, func(y mapping.Match) bool {
+				return x.AniDBID == y.AniDBID && slices.ContainsFunc(a, func(z mapping.Match) bool {
+					return z.AniDBID == y.AniDBID && z.Scope == y.Scope
+				})
+			}) {
+				return false
+			}
 		}
+		return true
 	}
-	return true
+	return within(a, b) && within(b, a)
 }
 
 // Claims reports whether AnimeThemes handles a series: whether it has a
@@ -537,11 +549,9 @@ func (a *Adapter) Claims(ctx context.Context, targets []pluginapp.Target) (bool,
 		if t.Season == nil {
 			continue
 		}
-		mapped, e := a.resolve(t)
-		if e != nil {
-			return false, e
-		}
-		if mapped.Status != mapping.Missing {
+		// An invalid manual mapping still claims the series, so that Select
+		// reports it for its season and the others get their themes.
+		if mapped, e := a.resolve(t); e != nil || mapped.Status != mapping.Missing {
 			return true, nil
 		}
 	}
@@ -620,8 +630,15 @@ func (a *Adapter) Select(ctx context.Context, t pluginapp.Target) ([]pluginapp.C
 		return nil, e
 	}
 	all := []animethemes.Anime{}
+	// An anime can list several AniDB IDs; the mapped one is its provenance.
+	mappedID := map[int]int{}
 	for _, id := range ids {
-		all = append(all, found[id]...)
+		for _, v := range found[id] {
+			if _, ok := mappedID[v.ID]; !ok {
+				mappedID[v.ID] = id
+			}
+			all = append(all, v)
+		}
 	}
 	override := a.config.SelectionOverrides[targetKey(t)]
 	opts := animethemes.Options{OP: enabled(a.config.OP), ED: enabled(a.config.ED), AllDistinct: a.config.AllDistinct || len(override) > 0, AllowSpoiler: a.config.AllowSpoiler, AllowNSFW: a.config.AllowNSFW, AllowOverlap: a.config.AllowOverlap}
@@ -645,7 +662,8 @@ func (a *Adapter) Select(ctx context.Context, t pluginapp.Target) ([]pluginapp.C
 		if title == "" {
 			title = fmt.Sprintf("%s%d", c.Type, c.Sequence)
 		}
-		out = append(out, pluginapp.Candidate{ID: id, Title: title, URL: c.URL, Extension: c.Extension, Provenance: fmt.Sprintf("%s:%s;anidb:%d;anime:%d", provenanceByID[c.AniDBID], mapped.Provenance.SHA256, c.AniDBID, c.AnimeID)})
+		anidb := mappedID[c.AnimeID]
+		out = append(out, pluginapp.Candidate{ID: id, Title: title, URL: c.URL, Extension: c.Extension, Provenance: fmt.Sprintf("%s:%s;anidb:%d;anime:%d", provenanceByID[anidb], mapped.Provenance.SHA256, anidb, c.AnimeID)})
 	}
 	if len(override) > 0 {
 		found := map[string]bool{}

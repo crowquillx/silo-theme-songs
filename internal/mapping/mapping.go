@@ -303,12 +303,15 @@ func ParseAnimeLists(data []byte) (*Snapshot, error) {
 			addedDefault := false
 			defaultSeason, _ := strconv.Atoi(p.season)
 			for _, r := range a.Rows {
-				seasonRaw := p.season
-				if p.provider == "tvdb_show" && r.TVDBSeason != "" {
-					seasonRaw = r.TVDBSeason
+				seasonRaw, other := r.TVDBSeason, r.TMDBSeason
+				if p.provider == "tmdb_show" {
+					seasonRaw, other = other, seasonRaw
 				}
-				if p.provider == "tmdb_show" && r.TMDBSeason != "" {
-					seasonRaw = r.TMDBSeason
+				if seasonRaw == "" {
+					if other != "" {
+						continue // the episodes are the other provider's
+					}
+					seasonRaw = p.season
 				}
 				season, e := strconv.Atoi(seasonRaw)
 				if e != nil || season < 0 {
@@ -445,6 +448,9 @@ func resolveSnapshot(s *Snapshot, q Query, source string) Result {
 	// leaves the season unresolved; duplicate routes to the same ID were merged.
 	for i, a := range out.Matches {
 		for _, b := range out.Matches[i+1:] {
+			if a.AniDBID == b.AniDBID {
+				continue // regular and special episodes of one anime
+			}
 			for _, x := range a.Coverage {
 				for _, y := range b.Coverage {
 					if (x.Open || y.First <= x.Last) && (y.Open || x.First <= y.Last) {

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
+	"github.com/crowquillx/silo-theme-songs/pkg/provider"
 	"github.com/crowquillx/silo-theme-songs/pkg/siloapi"
 )
 
@@ -388,5 +389,16 @@ func TestSlowPageReadKeepsNewerLibraries(t *testing.T) {
 	s.keepLibrariesLocked([]siloapi.Library{{ID: "old"}}, early)
 	if len(s.libs) != 1 || s.libs[0].ID != "new" || !s.libsAt.Equal(late) {
 		t.Fatalf("kept %+v of %v", s.libs, s.libsAt)
+	}
+}
+
+func TestNewItemsShowReviewCandidatesAndNotices(t *testing.T) {
+	s := New(nil, nil, nil)
+	s.newReport = Report{At: time.Now(), Mode: "sync", Notices: []string{"A notice."}, Truncated: true, Rows: []Row{{Item: "Film", Season: -1, Action: "needs_review", Candidates: []provider.ReviewCandidate{{ID: "abc", Title: "Main theme", URL: "https://www.youtube.com/watch?v=abc"}}}}}
+	body := getPage(t, s)
+	for _, want := range []string{`<a href="https://www.youtube.com/watch?v=abc"`, "Main theme", "<p>A notice.</p>", "This page shows 1,000 rows"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("the page lacks %q", want)
+		}
 	}
 }

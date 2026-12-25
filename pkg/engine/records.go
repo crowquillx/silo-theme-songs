@@ -94,6 +94,8 @@ func (e *Engine) MarkDiscovered(dest destinations.Destination, filename, observe
 	return r, nil
 }
 
+// MarkStale freezes an owner's themes. Failed and pending records are left
+// out: they may have no file, and restoring them would protect the folder.
 func (e *Engine) MarkStale(dest destinations.Destination) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -102,7 +104,7 @@ func (e *Engine) MarkStale(dest destinations.Destination) error {
 	}
 	changed := false
 	for i, r := range e.state.Records {
-		if r.LibraryID == dest.LibraryID && r.LocalPath == dest.LocalPath && r.OwnerID == dest.OwnerID && r.Status != Protected && r.Status != Removing {
+		if r.LibraryID == dest.LibraryID && r.LocalPath == dest.LocalPath && r.OwnerID == dest.OwnerID && r.Status != Protected && r.Status != Removing && r.Status != Failed && r.Status != Pending {
 			r.Status = Stale
 			r.Updated = time.Now().UTC()
 			e.state.Records[i] = r
@@ -235,31 +237,30 @@ func (e *Engine) forget(dest destinations.Destination) error {
 // Recover resolves pending intents. A pending file whose content matches
 // becomes published; a missing one becomes a retryable failure. A removal
 // that was interrupted finishes. A record whose file cannot be read stays as
-// it is for the next run, and the others are still resolved.
+// it is for the next run, and no failed folder holds up the others. A
+// missing folder can be deleted or on a disk that is not mounted, so its
+// pending records stay for ForgetDeleted's caller to judge.
 func (e *Engine) Recover(ctx context.Context) (int, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.closed {
 		return 0, errors.New("engine closed")
 	}
-	var unread error
+	var failures []error
 	for i := 0; i < len(e.state.Records); {
 		if e.state.Records[i].Status != Removing {
 			i++
 			continue
 		}
 		if err := ctx.Err(); err != nil {
-			return 0, err
+			return 0, errors.Join(append(failures, err)...)
 		}
 		n := len(e.state.Records)
 		err := e.finishRemoval(ctx, i)
 		if len(e.state.Records) == n {
 			// A changed file is now protected; anything else is retried.
 			if err != nil && e.state.Records[i].Status == Removing {
-				if !ReadFailed(err) {
-					return 0, errors.Join(unread, err)
-				}
-				unread = errors.Join(unread, err)
+				failures = append(failures, err)
 			}
 			i++
 		}
@@ -270,15 +271,15 @@ func (e *Engine) Recover(ctx context.Context) (int, error) {
 			continue
 		}
 		if err := ctx.Err(); err != nil {
-			return count, err
+			return count, errors.Join(append(failures, err)...)
 		}
 		owner, unlock, err := lockOwner(ctx, r.LocalPath)
-		if ReadFailed(err) {
-			unread = errors.Join(unread, err)
+		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err != nil {
-			return count, errors.Join(unread, err)
+			failures = append(failures, err)
+			continue
 		}
 		err = verifyRecord(owner, r)
 		if err == nil {
@@ -286,7 +287,7 @@ func (e *Engine) Recover(ctx context.Context) (int, error) {
 		}
 		unlock()
 		if ReadFailed(err) {
-			unread = errors.Join(unread, err)
+			failures = append(failures, err)
 			continue
 		}
 		if errors.Is(err, os.ErrNotExist) {
@@ -300,10 +301,10 @@ func (e *Engine) Recover(ctx context.Context) (int, error) {
 		r.Updated = time.Now().UTC()
 		e.state.Records[i] = r
 		if saveErr := e.save(); saveErr != nil {
-			return count, saveErr
+			return count, errors.Join(append(failures, saveErr)...)
 		}
 	}
-	return count, unread
+	return count, errors.Join(failures...)
 }
 
 // Restore returns stale records to published once the caller proves the

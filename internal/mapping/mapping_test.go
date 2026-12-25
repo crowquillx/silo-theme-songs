@@ -198,3 +198,42 @@ func TestStoreKeepsLastValidSnapshot(t *testing.T) {
 		t.Fatalf("lost last good: %+v", got)
 	}
 }
+
+func TestAnimeListsRowsApplyOnlyToTheirProvider(t *testing.T) {
+	snapshot, e := ParseAnimeLists([]byte(`<anime-list>
+ <anime anidbid="1" tvdbid="10" defaulttvdbseason="1" tmdbtv="20" tmdbseason="1"><mapping-list><mapping anidbseason="0" tvdbseason="0">;1-3;</mapping></mapping-list></anime>
+ <anime anidbid="2" tvdbid="11" defaulttvdbseason="1" tmdbtv="21" tmdbseason="1"><mapping-list><mapping anidbseason="0" tmdbseason="0">;1-3;</mapping></mapping-list></anime>
+ </anime-list>`))
+	if e != nil {
+		t.Fatal(e)
+	}
+	r := NewResolver(nil, snapshot)
+	for _, tc := range []struct {
+		provider, id string
+		season       int
+		scope        string // empty when nothing is mapped
+	}{{"tvdb_show", "10", 0, "S"}, {"tvdb_show", "10", 1, "R"}, {"tmdb_show", "20", 0, ""}, {"tmdb_show", "20", 1, "R"}, {"tmdb_show", "21", 0, "S"}, {"tmdb_show", "21", 1, "R"}, {"tvdb_show", "11", 0, ""}, {"tvdb_show", "11", 1, "R"}} {
+		got := r.Resolve(Query{Provider: tc.provider, ID: tc.id, Season: tc.season})
+		if tc.scope == "" {
+			if got.Status != Missing {
+				t.Errorf("%s:%s:s%d = %+v, want missing", tc.provider, tc.id, tc.season, got)
+			}
+		} else if got.Status != Resolved || len(got.Matches) != 1 || got.Matches[0].Scope != tc.scope {
+			t.Errorf("%s:%s:s%d = %+v, want one %s match", tc.provider, tc.id, tc.season, got, tc.scope)
+		}
+	}
+}
+
+func TestOneAnimeAsRegularAndSpecialIsNotAmbiguous(t *testing.T) {
+	primary, e := ParseAniBridge([]byte(`{"$meta":{"schema_version":"3"},"tmdb_show:12:s4":{"anidb:11350:R":{"1-4":"1-4"},"anidb:11350:S":{"4-5":"1-2"}},"tmdb_show:12:s5":{"anidb:11350:R":{"1-4":"1-4"},"anidb:11350:S":{"4-5":"1-2"},"anidb:7:R":{"5-6":"1-2"}}}`))
+	if e != nil {
+		t.Fatal(e)
+	}
+	r := NewResolver(primary, nil)
+	if got := r.Resolve(Query{Provider: "tmdb_show", ID: "12", Season: 4}); got.Status != Resolved || matchIDs(got) != "11350,11350" {
+		t.Fatalf("one anime: %+v", got)
+	}
+	if got := r.Resolve(Query{Provider: "tmdb_show", ID: "12", Season: 5}); got.Status != Ambiguous {
+		t.Fatalf("two anime: %+v", got)
+	}
+}
