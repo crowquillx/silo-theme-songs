@@ -89,11 +89,18 @@ A step of 1 LUFS is about 1 dB, and 10 steps sound about twice as loud. Leveling
 
 Changing **Theme volume** or a theme's source affects new downloads only. Turn on **Re-download themes that don't match these settings** to bring existing themes in line, like the Jellyfin AnimeThemes plugin's **Enforce conformity** option. Each run then:
 
-- downloads a theme again when its volume differs from **Theme volume**, including themes downloaded before this setting existed;
+- replaces a theme when its volume differs from **Theme volume**, including themes downloaded before this setting existed. See below for when this needs a download;
 - replaces a ThemerrDB or YouTube theme whose source changed, such as after you save a URL override;
 - removes AnimeThemes themes the settings no longer select, such as endings after you turn off **Anime endings**.
 
-The old theme stays until its replacement is saved, so a failed download leaves it playing. A folder for which the settings select no theme at all keeps its themes, because that can also mean a source has no data for now. Only themes Theme Songs downloaded are replaced; themes you added or edited, and skipped items and libraries, are left alone. Try it with **Dry run** first: the Theme Songs page lists each theme as `would_download` and `would_remove`. **Downloads per run** limits replacements too.
+The old theme stays until its replacement is saved, so a failed download leaves it playing. A folder for which the settings select no theme at all keeps its themes, because that can also mean a source has no data for now. Only themes Theme Songs downloaded are replaced; themes you added or edited, and skipped items and libraries, are left alone. Try it with **Dry run** first: the Theme Songs page lists each theme as `would_download` and `would_remove`. **Downloads per run** limits replacements too, with or without a download.
+
+A theme that only needs another volume is made from the saved file without downloading anything, so it also works when the video is gone. This encodes the theme once more, which costs a little quality. It is therefore done once per download: the next volume change downloads the theme again. A volume change also downloads when:
+
+- the new volume is **Original**;
+- the saved theme has its source's own volume, unless the source is an MP3, which was then saved as it is;
+- the theme's peaks kept it below its old volume or don't allow the new one;
+- the source changed, or the saved file can't be read or converted.
 
 ### JSON settings
 

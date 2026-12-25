@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -301,12 +302,42 @@ func openTheme(owner *os.Root, r Record) (*os.File, error) {
 	return theme.Open(r.Filename)
 }
 
-func verifyContent(f *os.File, r Record) error {
+func verifyContent(f io.Reader, r Record) error {
 	hash, n, err := checksumReader(f)
 	if err != nil || n != r.Size || hash != r.Checksum {
 		return errors.New("managed theme checksum changed")
 	}
 	return nil
+}
+
+// CopyTheme writes a theme Silo lists to w. It is an error, and what was
+// written is worthless, unless every byte matches the theme's record. It
+// changes neither the file nor the record.
+func (e *Engine) CopyTheme(ctx context.Context, rec Record, w io.Writer) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return errors.New("engine closed")
+	}
+	i := e.find(rec)
+	if i < 0 || e.state.Records[i].Status != Discovered {
+		return errors.New("only a theme Silo lists can be copied")
+	}
+	r := e.state.Records[i]
+	owner, unlock, err := lockOwner(ctx, r.LocalPath)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := requireMarker(owner, e.provider, r.OwnerID); err != nil {
+		return err
+	}
+	f, err := openTheme(owner, r)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return verifyContent(io.TeeReader(contextReader{ctx, f}, w), r)
 }
 
 // Remove deletes a published or discovered theme the engine manages and

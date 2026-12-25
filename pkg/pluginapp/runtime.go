@@ -1185,6 +1185,11 @@ func (s *Server) processTarget(r *run, src *source, scan *destinations.Scan, inv
 				report.add(out)
 				continue
 			}
+			if done, ok := s.relevel(r, src, target, dest, records, candidate, out, resolve, func() { scan.Reset() }); !ok {
+				return
+			} else if done {
+				continue
+			}
 			if preflight, ok := src.provider.(interface {
 				Preflight(context.Context, Candidate) error
 			}); ok {

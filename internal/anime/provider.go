@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -661,6 +662,11 @@ func (a *Adapter) Fetch(ctx context.Context, c pluginapp.Candidate) (*provider.S
 	return a.downloader.Fetch(ctx, provider.Source{URL: c.URL, Origin: "override", Format: c.Extension})
 }
 
+func (a *Adapter) CanRelevel(ctx context.Context) error { return a.downloader.CanRelevel(ctx) }
+func (a *Adapter) Relevel(ctx context.Context, from float64, saved func(context.Context, io.Writer) error) (*provider.StagedAudio, error) {
+	return a.downloader.Relevel(ctx, from, saved)
+}
+
 // Preflight lets the runtime refuse download readiness before Fetch when the
 // configured probing or conversion tools are missing or unsupported.
 
@@ -680,3 +686,4 @@ var _ pluginapp.Factory = New
 var _ pluginapp.Provider = (*Adapter)(nil)
 var _ pluginapp.Claimer = (*Adapter)(nil)
 var _ pluginapp.Planner = (*Adapter)(nil)
+var _ pluginapp.Releveler = (*Adapter)(nil)

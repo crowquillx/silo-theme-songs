@@ -111,6 +111,8 @@ Fixture tests generate pink noise at quiet and loud levels as Ogg/Vorbis and MP3
 
 Fixture runs against the fake Silo cover replacing a theme after a volume change, with dry run first, replacing a changed source, keeping the old theme when the download fails, and removing a deselected anime ending while keeping a season's themes when nothing is selected. Engine tests cover removal, a changed file and an interrupted removal.
 
+Since then, a volume change makes the theme from the saved file where it can. The engine copies the file only if its checksum matches the record. FFmpeg measures the copy, and one gain and one encode bring it to the new level. Records of such themes are marked `releveled`, and a marked theme is downloaded for the next change, so a theme is never more than one encode further from its source than a download. An MP3 kept in its original encoding uses up its one local change too, since records do not tell it apart. Older versions ignore the mark and drop it when they save, which allows one more local change after going back to a newer version. A ThemerrDB link is confirmed first, as before a download; when ThemerrDB does not answer, the saved audio is used and a later run notices a replaced link.
+
 Not yet checked against a live Silo server: whether Silo drops the old theme when it scans the `theme-music` folder after a removal. Until it does, Silo may list a theme whose file is gone.
 
 ## animap mappings

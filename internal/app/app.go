@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"path/filepath"
 	"slices"
 	"time"
@@ -133,7 +134,13 @@ func (a *App) lookup(ctx context.Context, t pluginapp.Target, confirm bool) (plu
 func (a *App) Fetch(ctx context.Context, c pluginapp.Candidate) (*provider.StagedAudio, error) {
 	return a.downloader.Fetch(ctx, provider.Source{URL: c.URL, Format: c.Extension, Origin: c.Provenance, Extract: c.Extract})
 }
+func (a *App) CanRelevel(ctx context.Context) error { return a.downloader.CanRelevel(ctx) }
+func (a *App) Relevel(ctx context.Context, from float64, saved func(context.Context, io.Writer) error) (*provider.StagedAudio, error) {
+	return a.downloader.Relevel(ctx, from, saved)
+}
 func (a *App) Preflight(ctx context.Context, c pluginapp.Candidate) error {
 	_, e := a.downloader.Preflight(ctx, provider.Source{Format: c.Extension, Extract: c.Extract})
 	return e
 }
+
+var _ pluginapp.Releveler = (*App)(nil)

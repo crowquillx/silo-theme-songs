@@ -52,7 +52,11 @@ type Record struct {
 	// Audio names the processing the file received, such as the loudness
 	// target. Empty, as in records from before loudness settings, means the
 	// source's own level.
-	Audio    string `json:"audio,omitempty"`
+	Audio string `json:"audio,omitempty"`
+	// Releveled marks a theme made from the one saved before it, not from its
+	// source. Versions without this field ignore it and drop it when they save.
+	Releveled bool `json:"releveled,omitempty"`
+
 	Filename string `json:"filename"`
 	Checksum string `json:"checksum"`
 	Size     int64  `json:"size"`
@@ -334,6 +338,16 @@ func (e *Engine) Publish(ctx context.Context, dest destinations.Destination, sou
 // PublishAudio publishes like Publish and records the audio processing the
 // staged file received.
 func (e *Engine) PublishAudio(ctx context.Context, dest destinations.Destination, sourceID, audio, filename, stagedPath string, revalidate func(context.Context) error) (Record, error) {
+	return e.publish(ctx, dest, sourceID, audio, false, filename, stagedPath, revalidate)
+}
+
+// PublishReleveled publishes like PublishAudio and records that the file was
+// made from a saved theme.
+func (e *Engine) PublishReleveled(ctx context.Context, dest destinations.Destination, sourceID, audio, filename, stagedPath string, revalidate func(context.Context) error) (Record, error) {
+	return e.publish(ctx, dest, sourceID, audio, true, filename, stagedPath, revalidate)
+}
+
+func (e *Engine) publish(ctx context.Context, dest destinations.Destination, sourceID, audio string, releveled bool, filename, stagedPath string, revalidate func(context.Context) error) (Record, error) {
 	if err := validDestination(dest); err != nil {
 		return Record{}, err
 	}
@@ -431,7 +445,7 @@ func (e *Engine) PublishAudio(ctx context.Context, dest destinations.Destination
 	if err := checkUnownedAudio(owner, theme, owned); err != nil {
 		return Record{}, err
 	}
-	r := Record{Destination: dest, Provider: e.provider, LibraryID: dest.LibraryID, OwnerID: dest.OwnerID, LocalPath: dest.LocalPath, ServerPath: dest.ServerPath, Fingerprint: dest.Fingerprint, SourceID: sourceID, Audio: audio, Filename: filename, Checksum: checksum, Size: size, Status: Pending, Updated: time.Now().UTC()}
+	r := Record{Destination: dest, Provider: e.provider, LibraryID: dest.LibraryID, OwnerID: dest.OwnerID, LocalPath: dest.LocalPath, ServerPath: dest.ServerPath, Fingerprint: dest.Fingerprint, SourceID: sourceID, Audio: audio, Releveled: releveled, Filename: filename, Checksum: checksum, Size: size, Status: Pending, Updated: time.Now().UTC()}
 	var old Record
 	if replaceIndex >= 0 {
 		old = e.state.Records[replaceIndex]

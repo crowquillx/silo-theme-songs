@@ -409,18 +409,8 @@ func (d *Downloader) Fetch(ctx context.Context, source Source) (_ *StagedAudio, 
 	}
 	// An MP3 already close to the target keeps its original encoding.
 	if format != "mp3" || math.Abs(gain) >= minGain {
-		path, err = d.convertMP3(jobCtx, dir, path, audio, gain, max)
+		path, info, err = d.encode(jobCtx, dir, path, audio, gain, max)
 		if err != nil {
-			return nil, err
-		}
-		info, err = os.Lstat(path)
-		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
-			return nil, &Error{InvalidAudio, "converted file"}
-		}
-		if info.Size() > max {
-			return nil, &Error{LimitExceeded, "converted size"}
-		}
-		if _, err := d.probe(jobCtx, path, "mp3"); err != nil {
 			return nil, err
 		}
 	}
@@ -431,6 +421,25 @@ func (d *Downloader) Fetch(ctx context.Context, source Source) (_ *StagedAudio, 
 		d.mu.Unlock()
 	}
 	return &StagedAudio{Path: path, Format: "mp3", Size: info.Size(), dir: dir}, nil
+}
+
+// encode converts a validated file with convertMP3 and validates the result.
+func (d *Downloader) encode(ctx context.Context, dir, input string, audio audioStream, gain float64, max int64) (string, os.FileInfo, error) {
+	path, err := d.convertMP3(ctx, dir, input, audio, gain, max)
+	if err != nil {
+		return "", nil, err
+	}
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		return "", nil, &Error{InvalidAudio, "converted file"}
+	}
+	if info.Size() > max {
+		return "", nil, &Error{LimitExceeded, "converted size"}
+	}
+	if _, err := d.probe(ctx, path, "mp3"); err != nil {
+		return "", nil, err
+	}
+	return path, info, nil
 }
 
 // recordFailure notes an unexplained yt-dlp failure. Three different videos
@@ -702,20 +711,30 @@ func (d *Downloader) loudnessGain(ctx context.Context, input, format string) (fl
 var ebur128Summary = regexp.MustCompile(`(?s)Integrated loudness:\s+I:\s+(\S+) LUFS.*True peak:\s+Peak:\s+(\S+) dBFS`)
 
 func (d *Downloader) ebur128Gain(ctx context.Context, input string) (float64, error) {
-	// framelog=verbose keeps the line per 100 ms out of the log.
-	log, err := d.measure(ctx, input, "ebur128=peak=true:framelog=verbose")
+	integrated, truePeak, err := d.ebur128Totals(ctx, input)
 	if err != nil {
 		return 0, err
 	}
+	return normalizationGain(d.Loudness, integrated, truePeak)
+}
+
+// ebur128Totals returns the measured loudness, which is a number, and the true
+// peak, both as FFmpeg prints them.
+func (d *Downloader) ebur128Totals(ctx context.Context, input string) (integrated, truePeak string, err error) {
+	// framelog=verbose keeps the line per 100 ms out of the log.
+	log, err := d.measure(ctx, input, "ebur128=peak=true:framelog=verbose")
+	if err != nil {
+		return "", "", err
+	}
 	m := ebur128Summary.FindSubmatch(log[max(0, bytes.LastIndex(log, []byte("Summary:"))):])
 	if m == nil {
-		return 0, &Error{InvalidAudio, "loudness analysis output"}
+		return "", "", &Error{InvalidAudio, "loudness analysis output"}
 	}
 	// ebur128's scale ends at 10 LUFS, which only broken audio reaches.
 	if i, err := strconv.ParseFloat(string(m[1]), 64); err != nil || i >= 9.9 {
-		return 0, &Error{InvalidAudio, "loudness analysis output"}
+		return "", "", &Error{InvalidAudio, "loudness analysis output"}
 	}
-	return normalizationGain(d.Loudness, string(m[1]), string(m[2]))
+	return string(m[1]), string(m[2]), nil
 }
 
 func (d *Downloader) loudnormGain(ctx context.Context, input string) (float64, error) {

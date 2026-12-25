@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -422,6 +423,14 @@ type LookupUser interface {
 // usually the same.
 type Confirmer interface {
 	Confirm(context.Context, Target, Candidate) (Candidate, error)
+}
+
+// Releveler is implemented by both providers. Relevel makes a theme at the
+// configured volume from a saved one, which saved copies; see
+// provider.Downloader.Relevel. CanRelevel reports why it could not.
+type Releveler interface {
+	CanRelevel(context.Context) error
+	Relevel(ctx context.Context, from float64, saved func(context.Context, io.Writer) error) (*provider.StagedAudio, error)
 }
 
 // StatusReporter is implemented by both providers. Status describes the
