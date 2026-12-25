@@ -1164,6 +1164,7 @@ func (s *Server) processTarget(r *run, src *source, scan *destinations.Scan, inv
 	}
 	confirmed := make([]bool, len(candidates))
 	for _, dest := range dests {
+		planned := map[string]bool{} // themes a preview would download here
 		for i := 0; i < len(candidates); i++ {
 			candidate := candidates[i]
 			out := row
@@ -1234,6 +1235,8 @@ func (s *Server) processTarget(r *run, src *source, scan *destinations.Scan, inv
 			if r.preview {
 				if date := r.dead.planned(candidate); date != "" {
 					out.Reason, out.NextTry = goneReason, date
+				} else {
+					planned[stableID] = true
 				}
 				out.Action = "would_download"
 				report.add(out)
@@ -1359,7 +1362,7 @@ func (s *Server) processTarget(r *run, src *source, scan *destinations.Scan, inv
 		if redownload {
 			// After this folder's downloads, so its old themes go only
 			// once their replacements are saved.
-			s.removeMismatched(r, src, scan, item, sn, dest, candidates, profile, func() error {
+			s.removeMismatched(r, src, scan, item, sn, dest, candidates, planned, profile, func() error {
 				scan.Reset()
 				fresh, err := scan.Resolve(season)
 				if err == nil && !slices.Contains(fresh, dest) {
@@ -1373,10 +1376,11 @@ func (s *Server) processTarget(r *run, src *source, scan *destinations.Scan, inv
 
 // removeMismatched removes a folder's managed themes that the settings no
 // longer select, or that were saved with other audio settings. It waits until
-// every selected theme is saved there, so the folder is never left without
-// one. Protected, stale and unconfirmed themes are left alone. prove reads the
-// folder afresh before the first removal, as scan can be out of date.
-func (s *Server) removeMismatched(r *run, src *source, scan *destinations.Scan, item siloapi.Item, season int, dest destinations.Destination, candidates []Candidate, profile string, prove func() error) {
+// every selected theme is saved there, or planned in a preview, so the folder
+// is never left without one. Protected, stale and unconfirmed themes are left
+// alone. prove reads the folder afresh before the first removal, as scan can be
+// out of date.
+func (s *Server) removeMismatched(r *run, src *source, scan *destinations.Scan, item siloapi.Item, season int, dest destinations.Destination, candidates []Candidate, planned map[string]bool, profile string, prove func() error) {
 	records := r.recordsAt(src, dest.LocalPath, scan.ReadDir)
 	wanted := map[string]bool{}
 	for _, c := range candidates {
@@ -1386,7 +1390,7 @@ func (s *Server) removeMismatched(r *run, src *source, scan *destinations.Scan, 
 		id := sourceID(c)
 		wanted[id] = true
 		cur, ok := matching(records, dest, id, profile)
-		if !r.preview && (!ok || cur.Status != engine.Published && cur.Status != engine.Discovered) {
+		if !planned[id] && (!ok || cur.Status != engine.Published && cur.Status != engine.Discovered) {
 			return
 		}
 	}

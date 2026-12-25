@@ -450,3 +450,21 @@ func TestGoneVideosShareASummaryLine(t *testing.T) {
 		}
 	}
 }
+
+// Scheduled runs skip the new video, so the preview must not list the current
+// theme for removal.
+func TestPreviewKeepsThemeWhoseReplacementIsGone(t *testing.T) {
+	s, cfg, p, _ := deadLinkServer(t)
+	if r := syncOnce(s); r.Downloaded != 1 {
+		t.Fatalf("first run: %+v", r)
+	}
+	p.links["m2"] = "gone"
+	cfg.Redownload = ptr(true)
+	if err := s.ConfigureLocal(context.Background(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	r := s.Execute(context.Background(), "preview", nil)
+	if row := rowOf(t, r, "m2"); row.Action != "would_download" || row.NextTry == "" || hasAction(r.Rows, "would_remove") {
+		t.Fatalf("preview: %+v", r.Rows)
+	}
+}
