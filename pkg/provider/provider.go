@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"path"
 	"regexp"
 	"strings"
 )
@@ -115,10 +116,7 @@ func (r *Resolver) Resolve(ctx context.Context, req Request) (Source, error) {
 		return Source{}, err
 	}
 	s, err := r.source(value, "themerrdb", req.IDs.TMDB)
-	if err != nil {
-		return Source{}, &Error{Malformed, "themerrdb URL"}
-	}
-	if !s.Extract {
+	if err != nil || !s.Extract {
 		return Source{}, &Error{Malformed, "themerrdb URL"}
 	}
 	return s, nil
@@ -160,7 +158,7 @@ func (r *Resolver) source(raw, origin, id string) (Source, error) {
 	if !hostAllowed(host, r.AllowedDirectHosts) {
 		return Source{}, &Error{UnsafeURL, "direct host"}
 	}
-	ext := strings.ToLower(pathExt(u.EscapedPath()))
+	ext := strings.ToLower(path.Ext(u.EscapedPath()))
 	if !directFormats[ext] {
 		return Source{}, &Error{UnsafeURL, "direct format"}
 	}
@@ -205,12 +203,4 @@ func validVideoURL(u *url.URL) bool {
 		return false
 	}
 	return regexp.MustCompile(`^[A-Za-z0-9_-]{11}$`).MatchString(u.Query().Get("v"))
-}
-
-func pathExt(p string) string {
-	i := strings.LastIndexByte(p, '.')
-	if i < 0 {
-		return ""
-	}
-	return p[i:]
 }

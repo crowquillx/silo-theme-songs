@@ -96,18 +96,22 @@ func (s *aheadServer) client() *Client {
 	return c
 }
 
+// announce plans the lookups on c, handing them out one by one.
+func announce(c *Client, lookups [][]int) {
+	c.ReadAhead(func() []int {
+		if len(lookups) == 0 {
+			return nil
+		}
+		ids := lookups[0]
+		lookups = lookups[1:]
+		return ids
+	})
+}
+
 // look makes each lookup in turn, as a run does, after announcing them all.
 func look(c *Client, plan bool, lookups [][]int) (got []map[int][]Anime, failed []string) {
 	if plan {
-		rest := lookups
-		c.ReadAhead(func() []int {
-			if len(rest) == 0 {
-				return nil
-			}
-			ids := rest[0]
-			rest = rest[1:]
-			return ids
-		})
+		announce(c, lookups)
 	}
 	for _, ids := range lookups {
 		found, e := c.LookupAniDB(context.Background(), ids)
@@ -254,15 +258,7 @@ func TestReadAheadPassesOverUnusedLookups(t *testing.T) {
 		planned[n][i] = 5001 + i
 	}
 	planned[2], planned[n] = planned[n], planned[2]
-	rest := planned
-	c.ReadAhead(func() []int {
-		if len(rest) == 0 {
-			return nil
-		}
-		ids := rest[0]
-		rest = rest[1:]
-		return ids
-	})
+	announce(c, planned)
 	for i, ids := range planned {
 		if i == 1 || i == 2 {
 			continue

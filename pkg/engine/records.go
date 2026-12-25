@@ -154,13 +154,7 @@ func (e *Engine) Check(ctx context.Context, dest destinations.Destination) ([]Re
 				verify = verifyRecord
 			}
 			if err := verify(owner, r); err != nil {
-				r.Status = Protected
-				r.Updated = time.Now().UTC()
-				e.state.Records[i] = r
-				if saveErr := e.save(); saveErr != nil {
-					return result, saveErr
-				}
-				return result, err
+				return result, e.protect(i, err)
 			}
 		}
 		result = append(result, r)
@@ -336,13 +330,7 @@ func (e *Engine) Remove(ctx context.Context, rec Record) error {
 	}
 	unlock()
 	if err != nil {
-		r.Status = Protected
-		r.Updated = time.Now().UTC()
-		e.state.Records[i] = r
-		if saveErr := e.save(); saveErr != nil {
-			return saveErr
-		}
-		return err
+		return e.protect(i, err)
 	}
 	old := r
 	r.Status = Removing

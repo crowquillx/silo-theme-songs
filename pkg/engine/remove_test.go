@@ -10,11 +10,7 @@ import (
 
 func TestRemoveDeletesManagedThemeAndForgetsIt(t *testing.T) {
 	d, stage, stateDir := fixture(t)
-	e, err := Open(stateDir, "general")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer e.Close()
+	e := openEngine(t, stateDir, "general")
 	r := publish(t, e, d, stage)
 	if err := e.Remove(context.Background(), r); err != nil {
 		t.Fatal(err)
@@ -36,11 +32,7 @@ func TestRemoveDeletesManagedThemeAndForgetsIt(t *testing.T) {
 
 func TestRemoveKeepsChangedFile(t *testing.T) {
 	d, stage, stateDir := fixture(t)
-	e, err := Open(stateDir, "general")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer e.Close()
+	e := openEngine(t, stateDir, "general")
 	r := publish(t, e, d, stage)
 	path := filepath.Join(d.LocalPath, "theme-music", r.Filename)
 	if err := os.WriteFile(path, []byte("edited by someone"), 0644); err != nil {

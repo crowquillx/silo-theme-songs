@@ -3,6 +3,7 @@ package pluginapp
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
@@ -55,11 +56,7 @@ func (s *Server) TestConfiguration(ctx context.Context, req *pluginv1.TestConfig
 		}
 	}
 	for _, id := range cfg.LibraryIDs {
-		found := false
-		for _, l := range libs {
-			found = found || l.ID == id
-		}
-		if !found {
+		if !slices.ContainsFunc(libs, func(l siloapi.Library) bool { return l.ID == id }) {
 			problems = append(problems, "Library "+id+" does not exist.")
 		}
 	}

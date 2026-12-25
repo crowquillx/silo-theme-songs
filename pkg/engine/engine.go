@@ -392,14 +392,12 @@ func (e *Engine) PublishAudio(ctx context.Context, dest destinations.Destination
 		return Record{}, errors.New("engine state full")
 	}
 	owned := map[string]Record{}
-	if len(e.state.Records) > 0 {
-		for _, r := range e.state.Records {
-			if r.LocalPath == dest.LocalPath && r.Status != Failed {
-				if err := requireMarker(owner, e.provider, dest.OwnerID); err != nil {
-					return Record{}, err
-				}
-				break
+	for _, r := range e.state.Records {
+		if r.LocalPath == dest.LocalPath && r.Status != Failed {
+			if err := requireMarker(owner, e.provider, dest.OwnerID); err != nil {
+				return Record{}, err
 			}
+			break
 		}
 	}
 	for i, r := range e.state.Records {

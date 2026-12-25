@@ -927,12 +927,7 @@ func TestSettingsCheck(t *testing.T) {
 }
 
 func hasAction(rows []Row, action string) bool {
-	for _, row := range rows {
-		if row.Action == action {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(rows, func(r Row) bool { return r.Action == action })
 }
 
 func TestSeasonTargetsCarryFilePaths(t *testing.T) {

@@ -193,8 +193,13 @@ func TestRejectUnexpectedBoundedPaginationAndCredentialRedirect(t *testing.T) {
 			}))
 			defer s.Close()
 			c, _ := New(s.URL, "secret", "p")
-			if _, e := c.Libraries(context.Background()); e == nil {
+			_, e := c.Libraries(context.Background())
+			if e == nil {
 				t.Fatal("accepted unsafe/incomplete response")
+			}
+			var failed *RequestError
+			if redirect && (!errors.As(e, &failed) || failed.Status != http.StatusFound) {
+				t.Fatalf("redirect was followed: %v", e)
 			}
 		})
 	}

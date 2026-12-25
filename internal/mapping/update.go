@@ -1,7 +1,6 @@
 package mapping
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -121,13 +120,9 @@ func (s *Store) get(ctx context.Context, rawURL string, o getOptions) (getResult
 	}
 	requestCtx, cancel := context.WithTimeout(ctx, o.timeout)
 	defer cancel()
-	client := s.HTTP
-	if client == nil {
-		client = &http.Client{Timeout: o.timeout}
-	}
-	bounded := *client
+	bounded := *s.HTTP
 	bounded.Timeout = o.timeout
-	bounded.Transport = ratelimit.Wrap(client.Transport, ratelimit.ExternalInterval)
+	bounded.Transport = ratelimit.Wrap(s.HTTP.Transport, ratelimit.ExternalInterval)
 	bounded.CheckRedirect = func(next *http.Request, via []*http.Request) error {
 		if o.noRedirect || next.URL.Scheme != "https" || len(via) > 5 {
 			return http.ErrUseLastResponse
@@ -185,12 +180,12 @@ func (s *Store) get(ctx context.Context, rawURL string, o getOptions) (getResult
 // UpdateAniBridge installs the current AniBridge file. data is nil when the
 // held copy is current; a failure leaves the held copy installed.
 func (s *Store) UpdateAniBridge(ctx context.Context, rawURL string, held Meta) (Meta, []byte, error) {
-	return s.updateSnapshot(ctx, cmp.Or(rawURL, DefaultAniBridgeURL), held, s.LoadAniBridge)
+	return s.updateSnapshot(ctx, rawURL, held, s.LoadAniBridge)
 }
 
 // UpdateAnimeLists does the same for Anime-Lists.
 func (s *Store) UpdateAnimeLists(ctx context.Context, rawURL string, held Meta) (Meta, []byte, error) {
-	return s.updateSnapshot(ctx, cmp.Or(rawURL, DefaultAnimeListsURL), held, s.LoadAnimeLists)
+	return s.updateSnapshot(ctx, rawURL, held, s.LoadAnimeLists)
 }
 
 // updateSnapshot sends the held copy's ETag, so an unchanged file is not
@@ -289,9 +284,6 @@ func (s *Store) latestTag(ctx context.Context, repo string) (string, string, err
 // replaces the held copy. data is nil when the held copy is current; a failure
 // leaves the held copy installed.
 func (s *Store) UpdateAnimap(ctx context.Context, rawURL string, held Meta) (Meta, []byte, error) {
-	if rawURL == "" {
-		rawURL = DefaultAnimapURL
-	}
 	have := held.SHA256 != "" && held.URL == rawURL
 	now := time.Now().UTC()
 	fileURL, tag := rawURL, ""

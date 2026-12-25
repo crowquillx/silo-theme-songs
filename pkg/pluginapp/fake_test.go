@@ -190,12 +190,7 @@ func (f *fakeSilo) addMovie(id, title string) *fakeItem {
 	f.t.Helper()
 	dir := filepath.Join(f.root, title)
 	video := filepath.Join(dir, "movie.mkv")
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		f.t.Fatal(err)
-	}
-	if err := os.WriteFile(video, []byte("video"), 0644); err != nil {
-		f.t.Fatal(err)
-	}
+	f.write(title + "/movie.mkv")
 	item := &fakeItem{id: id, kind: "movie", title: title, dir: dir, videos: []fakeVideo{{id: id + "-file", path: video, season: -1}}}
 	f.mu.Lock()
 	f.items = append(f.items, item)
@@ -210,12 +205,7 @@ func (f *fakeSilo) addSeries(id, title, tvdb string) *fakeItem {
 	dir := filepath.Join(f.root, title)
 	season := filepath.Join(dir, "Season 01")
 	video := filepath.Join(season, "e1.mkv")
-	if err := os.MkdirAll(season, 0755); err != nil {
-		f.t.Fatal(err)
-	}
-	if err := os.WriteFile(video, []byte("video"), 0644); err != nil {
-		f.t.Fatal(err)
-	}
+	f.write(title + "/Season 01/e1.mkv")
 	item := &fakeItem{id: id, kind: "series", title: title, tvdb: tvdb, dir: dir, videos: []fakeVideo{{id: id + "-e1", path: video, season: 1, episode: 1}}}
 	f.mu.Lock()
 	f.items = append(f.items, item)
@@ -230,12 +220,7 @@ func (f *fakeSilo) addSeason(item *fakeItem, season int) string {
 	f.t.Helper()
 	dir := filepath.Join(item.dir, fmt.Sprintf("Season %02d", season))
 	video := filepath.Join(dir, "e1.mkv")
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		f.t.Fatal(err)
-	}
-	if err := os.WriteFile(video, []byte("video"), 0644); err != nil {
-		f.t.Fatal(err)
-	}
+	f.write(strings.TrimPrefix(video, f.root))
 	f.mu.Lock()
 	item.videos = append(item.videos, fakeVideo{id: fmt.Sprintf("%s-s%de1", item.id, season), path: video, season: season, episode: 1})
 	f.owners[fmt.Sprintf("%s:s%d", item.id, season)] = dir

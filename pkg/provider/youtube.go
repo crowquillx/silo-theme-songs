@@ -4,6 +4,7 @@ import (
 	"context"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -196,10 +197,5 @@ var unavailableWithoutReason = []string{
 }
 
 func mentionsAny(text string, substrings []string) bool {
-	for _, m := range substrings {
-		if strings.Contains(text, m) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(substrings, func(m string) bool { return strings.Contains(text, m) })
 }

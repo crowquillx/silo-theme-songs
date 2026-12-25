@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os/exec"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -148,10 +149,5 @@ func (d *Downloader) Search(ctx context.Context, o SearchOptions) (_ []ReviewCan
 	return result, nil
 }
 func containsAny(s string, terms []string) bool {
-	for _, v := range terms {
-		if strings.Contains(" "+s+" ", " "+v+" ") {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(terms, func(v string) bool { return strings.Contains(" "+s+" ", " "+v+" ") })
 }

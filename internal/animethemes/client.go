@@ -4,6 +4,7 @@ package animethemes
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -36,19 +37,19 @@ type Resource struct {
 	Site       string
 }
 type Audio struct {
-	ID   int
-	Link string
+	ID   int    `json:"id"`
+	Link string `json:"link"`
 	// Basename is the file name with its extension; Filename omits it.
-	Basename string
-	Filename string
-	MIMEType string
-	Size     int64
+	Basename string `json:"basename"`
+	Filename string `json:"filename"`
+	MIMEType string `json:"mimetype"`
+	Size     int64  `json:"size"`
 }
 type Video struct {
-	ID      int
-	Overlap string // NONE, TRANS or OVER
-	NC      bool
-	Audio   *Audio
+	ID      int    `json:"id"`
+	Overlap string `json:"overlap"` // NONE, TRANS or OVER
+	NC      bool   `json:"nc"`
+	Audio   *Audio `json:"audio"`
 }
 type Entry struct {
 	ID      int
@@ -77,14 +78,6 @@ type Candidate struct {
 	Title, URL, Filename, Extension, MIMEType            string
 	Size                                                 int64
 }
-type Omission struct {
-	ThemeID, EntryID int
-	Reason           string
-}
-type Selection struct {
-	Candidates []Candidate
-	Omissions  []Omission
-}
 type Options struct{ OP, ED, AllDistinct, AllowSpoiler, AllowNSFW, AllowOverlap bool }
 
 type cacheEntry struct {
@@ -100,7 +93,7 @@ type Client struct {
 	PositiveTTL, NegativeTTL time.Duration
 	// MaxPages bounds the follow-up requests for nested lists in one batch.
 	MaxPages int
-	// PageSize is the length of each nested list page; zero means 1000.
+	// PageSize is the length of each nested list page.
 	PageSize int
 	mu       sync.Mutex
 	cache    map[int]cacheEntry
@@ -111,7 +104,7 @@ func NewClient(httpClient *http.Client) *Client {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 15 * time.Second}
 	}
-	return &Client{HTTP: httpClient, BaseURL: DefaultBaseURL, PositiveTTL: 24 * time.Hour, NegativeTTL: 2 * time.Hour, MaxPages: 20, cache: make(map[int]cacheEntry)}
+	return &Client{HTTP: httpClient, BaseURL: DefaultBaseURL, PositiveTTL: 24 * time.Hour, NegativeTTL: 2 * time.Hour, MaxPages: 20, PageSize: defaultPageSize, cache: make(map[int]cacheEntry)}
 }
 func validID(id int) bool         { return id > 0 }
 func copyAnime(a []Anime) []Anime { b := make([]Anime, len(a)); copy(b, a); return b }
@@ -138,23 +131,9 @@ type pageInfo struct {
 	HasNextPage bool   `json:"hasNextPage"`
 	EndCursor   string `json:"endCursor"`
 }
-type gqlAudio struct {
-	ID       int    `json:"id"`
-	Link     string `json:"link"`
-	Basename string `json:"basename"`
-	Filename string `json:"filename"`
-	MIMEType string `json:"mimetype"`
-	Size     int64  `json:"size"`
-}
-type gqlVideo struct {
-	ID      int       `json:"id"`
-	Overlap string    `json:"overlap"`
-	NC      bool      `json:"nc"`
-	Audio   *gqlAudio `json:"audio"`
-}
 type gqlVideos struct {
-	PageInfo pageInfo   `json:"pageInfo"`
-	Nodes    []gqlVideo `json:"nodes"`
+	PageInfo pageInfo `json:"pageInfo"`
+	Nodes    []Video  `json:"nodes"`
 }
 type gqlEntry struct {
 	ID      int       `json:"id"`
@@ -195,14 +174,7 @@ func (g gqlAnime) convert() Anime {
 	for _, t := range g.Themes {
 		theme := Theme{ID: t.ID, Type: t.Type, Sequence: t.Sequence, Slug: t.Slug}
 		for _, e := range t.Entries {
-			entry := Entry{ID: e.ID, Version: e.Version, NSFW: e.NSFW, Spoiler: e.Spoiler}
-			for _, v := range e.Videos.Nodes {
-				video := Video{ID: v.ID, Overlap: v.Overlap, NC: v.NC}
-				if v.Audio != nil {
-					video.Audio = &Audio{ID: v.Audio.ID, Link: v.Audio.Link, Basename: v.Audio.Basename, Filename: v.Audio.Filename, MIMEType: v.Audio.MIMEType, Size: v.Audio.Size}
-				}
-				entry.Videos = append(entry.Videos, video)
-			}
+			entry := Entry{ID: e.ID, Version: e.Version, NSFW: e.NSFW, Spoiler: e.Spoiler, Videos: e.Videos.Nodes}
 			theme.Entries = append(theme.Entries, entry)
 		}
 		a.Themes = append(a.Themes, theme)
@@ -211,11 +183,7 @@ func (g gqlAnime) convert() Anime {
 }
 
 func (c *Client) endpoint() (*url.URL, error) {
-	base := c.BaseURL
-	if base == "" {
-		base = DefaultBaseURL
-	}
-	u, e := url.Parse(base)
+	u, e := url.Parse(c.BaseURL)
 	if e != nil || u.Host == "" || u.Scheme != "https" && !(u.Scheme == "http" && (u.Hostname() == "127.0.0.1" || u.Hostname() == "localhost")) {
 		return nil, errors.New("AnimeThemes base URL must use HTTPS")
 	}
@@ -240,12 +208,8 @@ func (c *Client) request(ctx context.Context, endpoint *url.URL, attempts int, q
 		req.Header.Set("Accept", "application/json")
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("User-Agent", ratelimit.UserAgent)
-		client := c.HTTP
-		if client == nil {
-			client = &http.Client{Timeout: 15 * time.Second}
-		}
-		copyClient := *client
-		copyClient.Transport = ratelimit.Wrap(client.Transport, ratelimit.ExternalInterval)
+		copyClient := *c.HTTP
+		copyClient.Transport = ratelimit.Wrap(c.HTTP.Transport, ratelimit.ExternalInterval)
 		copyClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 		resp, e := copyClient.Do(req)
 		if e != nil {
@@ -429,14 +393,7 @@ func (c *Client) lookupBatch(ctx context.Context, ids []int, ahead bool) (map[in
 	if e != nil {
 		return nil, e
 	}
-	size := c.PageSize
-	if size <= 0 {
-		size = defaultPageSize
-	}
-	maxPages := c.MaxPages
-	if maxPages <= 0 {
-		maxPages = 20
-	}
+	size, maxPages := c.PageSize, c.MaxPages
 	attempts := maxAttempts
 	if ahead {
 		attempts, maxPages = 1, 0
@@ -494,9 +451,6 @@ func (c *Client) lookupBatch(ctx context.Context, ids []int, ahead bool) (map[in
 // accepts, follows bounded pagination of nested lists, and verifies each
 // returned anime contains the requested AniDB resource.
 func (c *Client) LookupAniDB(ctx context.Context, ids []int) (map[int][]Anime, error) {
-	if c == nil {
-		return nil, errors.New("nil AnimeThemes client")
-	}
 	uniq := map[int]bool{}
 	for _, id := range ids {
 		if !validID(id) {
@@ -556,16 +510,10 @@ func (c *Client) cached(keys []int) (out map[int][]Anime, missing []int) {
 func (c *Client) store(answers map[int][]Anime, ahead bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.cache == nil {
-		c.cache = make(map[int]cacheEntry)
-	}
 	for id, list := range answers {
 		ttl := c.PositiveTTL
 		if len(list) == 0 {
 			ttl = c.NegativeTTL
-		}
-		if ttl <= 0 {
-			ttl = time.Hour
 		}
 		c.cache[id] = cacheEntry{anime: list, expiry: time.Now().Add(ttl), ahead: ahead}
 	}
@@ -609,8 +557,12 @@ func aniDBID(a Anime) int {
 
 // Select returns at most one safe audio variant per theme unless AllDistinct
 // is enabled. Identity is theme ID plus audio ID, independent of list order.
-func Select(anime []Anime, opts Options) Selection {
-	var out Selection
+func Select(anime []Anime, opts Options) []Candidate {
+	type ranked struct {
+		Candidate
+		rank int
+	}
+	var out []Candidate
 	seen := map[string]bool{}
 	for _, a := range anime {
 		if a.ID <= 0 || aniDBID(a) <= 0 {
@@ -627,59 +579,20 @@ func Select(anime []Anime, opts Options) Selection {
 			if t.Sequence != nil {
 				seq = *t.Sequence
 			}
-			choices := []struct {
-				Candidate
-				rank int
-			}{}
+			choices := []ranked{}
 			for _, entry := range t.Entries {
-				if entry.ID <= 0 {
-					out.Omissions = append(out.Omissions, Omission{t.ID, entry.ID, "missing_identity"})
-					continue
-				}
-				reason := ""
-				if entry.NSFW && !opts.AllowNSFW {
-					reason = "nsfw"
-				}
-				if entry.Spoiler && !opts.AllowSpoiler {
-					reason = "spoiler"
-				}
-				if reason != "" {
-					out.Omissions = append(out.Omissions, Omission{t.ID, entry.ID, reason})
+				if entry.ID <= 0 || entry.NSFW && !opts.AllowNSFW || entry.Spoiler && !opts.AllowSpoiler {
 					continue
 				}
 				for _, v := range entry.Videos {
-					if v.ID <= 0 {
-						out.Omissions = append(out.Omissions, Omission{t.ID, entry.ID, "missing_identity"})
+					if v.ID <= 0 || !opts.AllowOverlap && !strings.EqualFold(v.Overlap, "None") || v.Audio == nil || audioExt(*v.Audio) == "" {
 						continue
 					}
-					if !opts.AllowOverlap && !strings.EqualFold(v.Overlap, "None") {
-						out.Omissions = append(out.Omissions, Omission{t.ID, entry.ID, "overlap"})
-						continue
-					}
-					if v.Audio == nil || audioExt(*v.Audio) == "" {
-						out.Omissions = append(out.Omissions, Omission{t.ID, entry.ID, "missing_or_invalid_audio"})
-						continue
-					}
-					choices = append(choices, struct {
-						Candidate
-						rank int
-					}{Candidate{AnimeID: a.ID, AniDBID: aniDBID(a), ThemeID: t.ID, EntryID: entry.ID, VideoID: v.ID, AudioID: v.Audio.ID, Type: t.Type, Sequence: seq, Title: t.Slug, URL: v.Audio.Link, Filename: v.Audio.Filename, Extension: audioExt(*v.Audio), MIMEType: v.Audio.MIMEType, Size: v.Audio.Size}, rank(v)})
+					choices = append(choices, ranked{Candidate{AnimeID: a.ID, AniDBID: aniDBID(a), ThemeID: t.ID, EntryID: entry.ID, VideoID: v.ID, AudioID: v.Audio.ID, Type: t.Type, Sequence: seq, Title: t.Slug, URL: v.Audio.Link, Filename: v.Audio.Filename, Extension: audioExt(*v.Audio), MIMEType: v.Audio.MIMEType, Size: v.Audio.Size}, rank(v)})
 				}
 			}
-			slices.SortFunc(choices, func(x, y struct {
-				Candidate
-				rank int
-			}) int {
-				if x.rank != y.rank {
-					return x.rank - y.rank
-				}
-				if x.EntryID != y.EntryID {
-					return x.EntryID - y.EntryID
-				}
-				if x.AudioID != y.AudioID {
-					return x.AudioID - y.AudioID
-				}
-				return x.VideoID - y.VideoID
+			slices.SortFunc(choices, func(x, y ranked) int {
+				return cmp.Or(x.rank-y.rank, x.EntryID-y.EntryID, x.AudioID-y.AudioID, x.VideoID-y.VideoID)
 			})
 			for _, ch := range choices {
 				key := fmt.Sprintf("%d:%d", t.ID, ch.AudioID)
@@ -687,33 +600,15 @@ func Select(anime []Anime, opts Options) Selection {
 					continue
 				}
 				seen[key] = true
-				out.Candidates = append(out.Candidates, ch.Candidate)
+				out = append(out, ch.Candidate)
 				if !opts.AllDistinct {
 					break
 				}
 			}
 		}
 	}
-	slices.SortFunc(out.Candidates, func(a, b Candidate) int {
-		if a.Type != b.Type {
-			return strings.Compare(a.Type, b.Type)
-		}
-		if a.Sequence != b.Sequence {
-			return a.Sequence - b.Sequence
-		}
-		if a.ThemeID != b.ThemeID {
-			return a.ThemeID - b.ThemeID
-		}
-		return a.AudioID - b.AudioID
-	})
-	slices.SortFunc(out.Omissions, func(a, b Omission) int {
-		if a.ThemeID != b.ThemeID {
-			return a.ThemeID - b.ThemeID
-		}
-		if a.EntryID != b.EntryID {
-			return a.EntryID - b.EntryID
-		}
-		return strings.Compare(a.Reason, b.Reason)
+	slices.SortFunc(out, func(a, b Candidate) int {
+		return cmp.Or(strings.Compare(a.Type, b.Type), a.Sequence-b.Sequence, a.ThemeID-b.ThemeID, a.AudioID-b.AudioID)
 	})
 	return out
 }

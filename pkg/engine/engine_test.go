@@ -28,6 +28,17 @@ func fixture(t *testing.T) (destinations.Destination, string, string) {
 	return d, stage, filepath.Join(base, "state")
 }
 
+// openEngine opens the engine and closes it when the test ends.
+func openEngine(t *testing.T, stateDir, provider string) *Engine {
+	t.Helper()
+	e, err := Open(stateDir, provider)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { e.Close() })
+	return e
+}
+
 func publish(t *testing.T, e *Engine, d destinations.Destination, stage string) Record {
 	t.Helper()
 	r, err := e.Publish(context.Background(), d, "tmdb:123", "general-themerrdb-123-title.mp3", stage, func(context.Context) error { return nil })
@@ -39,11 +50,7 @@ func publish(t *testing.T, e *Engine, d destinations.Destination, stage string) 
 
 func TestPublishAndExactDiscovery(t *testing.T) {
 	d, stage, stateDir := fixture(t)
-	e, err := Open(stateDir, "general")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer e.Close()
+	e := openEngine(t, stateDir, "general")
 	r := publish(t, e, d, stage)
 	if r.Status != Published || r.Destination.LocalPath != d.LocalPath || r.Checksum == "" {
 		t.Fatalf("record=%+v", r)
@@ -80,11 +87,7 @@ func TestPublishedThemeFollowsUmask(t *testing.T) {
 	umask := syscall.Umask(0o027)
 	defer syscall.Umask(umask)
 	d, stage, stateDir := fixture(t)
-	e, err := Open(stateDir, "general")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer e.Close()
+	e := openEngine(t, stateDir, "general")
 	r := publish(t, e, d, stage)
 	for path, want := range map[string]os.FileMode{
 		filepath.Join(d.LocalPath, "theme-music"):             0o750,
@@ -103,11 +106,7 @@ func TestPublishedThemeFollowsUmask(t *testing.T) {
 
 func TestOwnerProtectionAndNoClobber(t *testing.T) {
 	d, stage, stateDir := fixture(t)
-	e, err := Open(stateDir, "general")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer e.Close()
+	e := openEngine(t, stateDir, "general")
 	if _, err := Open(stateDir, "general"); err == nil {
 		t.Fatal("duplicate state open")
 	}
@@ -186,11 +185,7 @@ func TestPendingCrashRecoveryAndStaleFreeze(t *testing.T) {
 
 func TestRestoreOnlyExactVerifiedStaleDestination(t *testing.T) {
 	d, stage, stateDir := fixture(t)
-	e, err := Open(stateDir, "general")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer e.Close()
+	e := openEngine(t, stateDir, "general")
 	r := publish(t, e, d, stage)
 	if _, err := e.MarkDiscovered(d, r.Filename, d.OwnerID, strings.TrimSuffix(r.Filename, ".mp3")); err != nil {
 		t.Fatal(err)
@@ -216,7 +211,7 @@ func TestRestoreOnlyExactVerifiedStaleDestination(t *testing.T) {
 	if err := e.Close(); err != nil {
 		t.Fatal(err)
 	}
-	e, err = Open(stateDir, "general")
+	e, err := Open(stateDir, "general")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -227,11 +222,7 @@ func TestRestoreOnlyExactVerifiedStaleDestination(t *testing.T) {
 
 func TestRestoreNeverUnfreezesProtectedFile(t *testing.T) {
 	d, stage, stateDir := fixture(t)
-	e, err := Open(stateDir, "general")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer e.Close()
+	e := openEngine(t, stateDir, "general")
 	r := publish(t, e, d, stage)
 	if err := e.MarkStale(d); err != nil {
 		t.Fatal(err)
@@ -256,11 +247,7 @@ func TestRestoreNeverUnfreezesProtectedFile(t *testing.T) {
 
 func TestRestoreRequiresOwnerMarker(t *testing.T) {
 	d, stage, stateDir := fixture(t)
-	e, err := Open(stateDir, "general")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer e.Close()
+	e := openEngine(t, stateDir, "general")
 	publish(t, e, d, stage)
 	if err := e.MarkStale(d); err != nil {
 		t.Fatal(err)
@@ -278,13 +265,9 @@ func TestRestoreRequiresOwnerMarker(t *testing.T) {
 
 func TestMultipleDiscoveredThemes(t *testing.T) {
 	d, stage, stateDir := fixture(t)
-	e, err := Open(stateDir, "animethemes")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer e.Close()
+	e := openEngine(t, stateDir, "animethemes")
 	first := publish(t, e, d, stage)
-	_, err = e.Publish(context.Background(), d, "anime:2", "animethemes-2-ed1.ogg", stage, func(context.Context) error { return nil })
+	_, err := e.Publish(context.Background(), d, "anime:2", "animethemes-2-ed1.ogg", stage, func(context.Context) error { return nil })
 	if err == nil {
 		t.Fatal("second theme published before first discovery")
 	}
@@ -323,11 +306,7 @@ func TestMultipleDiscoveredThemes(t *testing.T) {
 
 func TestDiscoveredChecksumCheckedAgain(t *testing.T) {
 	d, stage, stateDir := fixture(t)
-	e, err := Open(stateDir, "general")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer e.Close()
+	e := openEngine(t, stateDir, "general")
 	r := publish(t, e, d, stage)
 	title := strings.TrimSuffix(r.Filename, ".mp3")
 	if _, err := e.MarkDiscovered(d, r.Filename, d.OwnerID, title); err != nil {
@@ -346,15 +325,11 @@ func TestDiscoveredChecksumCheckedAgain(t *testing.T) {
 
 func TestRecoverMissingFinalAllowsRetry(t *testing.T) {
 	d, stage, stateDir := fixture(t)
-	e, err := Open(stateDir, "general")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer e.Close()
+	e := openEngine(t, stateDir, "general")
 	r := Record{Destination: d, Provider: "general", LibraryID: d.LibraryID, OwnerID: d.OwnerID, LocalPath: d.LocalPath, ServerPath: d.ServerPath, Fingerprint: d.Fingerprint, SourceID: "tmdb:123", Filename: "general-themerrdb-123-title.mp3", Checksum: "old", Status: Pending}
 	e.mu.Lock()
 	e.state.Records = append(e.state.Records, r)
-	err = e.save()
+	err := e.save()
 	e.mu.Unlock()
 	if err != nil {
 		t.Fatal(err)
@@ -371,11 +346,7 @@ func TestRecoverMissingFinalAllowsRetry(t *testing.T) {
 
 func TestCheckRequiresOwnerMarker(t *testing.T) {
 	d, stage, stateDir := fixture(t)
-	e, err := Open(stateDir, "general")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer e.Close()
+	e := openEngine(t, stateDir, "general")
 	r := publish(t, e, d, stage)
 	if _, err := e.MarkDiscovered(d, r.Filename, d.OwnerID, strings.TrimSuffix(r.Filename, ".mp3")); err != nil {
 		t.Fatal(err)
@@ -390,12 +361,8 @@ func TestCheckRequiresOwnerMarker(t *testing.T) {
 
 func TestPublishRevalidationAndLockCancellation(t *testing.T) {
 	d, stage, stateDir := fixture(t)
-	e, err := Open(stateDir, "general")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer e.Close()
-	_, err = e.Publish(context.Background(), d, "tmdb:123", "general-themerrdb-123-title.mp3", stage, func(context.Context) error { return errors.New("media moved") })
+	e := openEngine(t, stateDir, "general")
+	_, err := e.Publish(context.Background(), d, "tmdb:123", "general-themerrdb-123-title.mp3", stage, func(context.Context) error { return errors.New("media moved") })
 	if err == nil || len(e.Records()) != 0 {
 		t.Fatalf("stale preview published: %v", err)
 	}
@@ -476,12 +443,8 @@ func TestOwnerErrorsNameTheFolder(t *testing.T) {
 		f.Close()
 		t.Skip("running with permission to open a mode 000 file")
 	}
-	e, err := Open(stateDir, "general")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer e.Close()
-	_, err = e.Publish(context.Background(), d, "tmdb:123", "general-themerrdb-123-title.mp3", stage, func(context.Context) error { return nil })
+	e := openEngine(t, stateDir, "general")
+	_, err := e.Publish(context.Background(), d, "tmdb:123", "general-themerrdb-123-title.mp3", stage, func(context.Context) error { return nil })
 	if !errors.Is(err, os.ErrPermission) || !strings.Contains(err.Error(), `owner lock in "`+d.LocalPath+`"`) {
 		t.Fatalf("lock error does not name the folder: %v", err)
 	}

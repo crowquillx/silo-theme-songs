@@ -61,9 +61,6 @@ func userAudio(store *engine.Engine, dests []destinations.Destination, readDir f
 		}
 		reasons = append(reasons, reason)
 	}
-	if len(reasons) == 0 {
-		return nil
-	}
 	for _, d := range dests {
 		if slices.ContainsFunc(store.RecordsAt(d.LocalPath), func(r engine.Record) bool { return r.Status != engine.Failed }) {
 			return nil

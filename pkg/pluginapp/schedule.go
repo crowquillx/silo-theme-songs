@@ -189,10 +189,7 @@ func recordRun(cfg Config, full bool, read map[string][]string, state map[string
 		saved.Known, saved.Listed = known, listings
 	} else {
 		for id, ids := range read {
-			seen := map[string]bool{}
-			for _, v := range saved.Known[id] {
-				seen[v] = true
-			}
+			seen := idSet(saved.Known[id])
 			for _, v := range ids {
 				if !seen[v] {
 					seen[v] = true

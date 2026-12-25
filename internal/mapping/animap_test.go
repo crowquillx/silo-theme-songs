@@ -165,7 +165,7 @@ func TestUpdateAnimapChecksTagFirstAndVerifies(t *testing.T) {
 	defer srv.Close()
 	s := NewStore(&http.Client{Transport: githubTransport{srv}})
 	ctx := context.Background()
-	meta, got, err := s.UpdateAnimap(ctx, "", Meta{})
+	meta, got, err := s.UpdateAnimap(ctx, DefaultAnimapURL, Meta{})
 	if err != nil || got == nil || meta.Tag != tag || meta.URL != DefaultAnimapURL || meta.SHA256 != hex.EncodeToString(sum[:]) || meta.CheckedAt.IsZero() {
 		t.Fatalf("first update: %+v %v", meta, err)
 	}
@@ -173,14 +173,14 @@ func TestUpdateAnimapChecksTagFirstAndVerifies(t *testing.T) {
 		t.Fatalf("not installed: %+v", x)
 	}
 	// Same tag: no download.
-	again, got, err := s.UpdateAnimap(ctx, "", meta)
+	again, got, err := s.UpdateAnimap(ctx, DefaultAnimapURL, meta)
 	if err != nil || got != nil || downloads.Load() != 1 || again.Tag != tag {
 		t.Fatalf("unchanged tag downloaded again: %+v %v downloads=%d", again, err, downloads.Load())
 	}
 	// A new release whose file does not match its checksum is refused and
 	// the held copy stays.
 	tag = "v2026.12.08"
-	failed, got, err := s.UpdateAnimap(ctx, "", meta)
+	failed, got, err := s.UpdateAnimap(ctx, DefaultAnimapURL, meta)
 	if err == nil || got != nil || failed.Tag != "v2026.12.01" || s.Animap().Source.Version != "v2026.12.01" {
 		t.Fatalf("bad checksum accepted: %+v %v", failed, err)
 	}

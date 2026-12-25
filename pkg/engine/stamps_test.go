@@ -24,11 +24,7 @@ const edited = "FIXTURE AUDIO"
 func stampedTheme(t *testing.T) (*Engine, destinations.Destination, Record, string, string) {
 	t.Helper()
 	d, stage, stateDir := fixture(t)
-	e, err := Open(stateDir, "general")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { e.Close() })
+	e := openEngine(t, stateDir, "general")
 	r := publish(t, e, d, stage)
 	e.now = func() time.Time { return time.Now().Add(time.Minute) }
 	check(t, e, d)
@@ -125,11 +121,7 @@ func TestStampedThemeEditsAreNoticed(t *testing.T) {
 // A file that changed moments ago is neither stamped nor trusted.
 func TestRecentlyChangedThemeIsRead(t *testing.T) {
 	d, stage, stateDir := fixture(t)
-	e, err := Open(stateDir, "general")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer e.Close()
+	e := openEngine(t, stateDir, "general")
 	r := publish(t, e, d, stage)
 	check(t, e, d)
 	if len(e.stamps) != 0 {

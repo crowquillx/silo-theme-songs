@@ -555,9 +555,6 @@ func (s *Server) start(mode string, only map[string][]string, fresh bool) *job {
 // Silo stops a plugin after 30 minutes without a call in either direction,
 // and a run's downloads and Silo API requests are not such calls.
 func (s *Server) keepRunning(done <-chan struct{}) {
-	if s.keepAlive == nil || s.keepAliveEvery <= 0 {
-		return
-	}
 	t := time.NewTicker(s.keepAliveEvery)
 	defer t.Stop()
 	warned := false
@@ -1433,15 +1430,6 @@ func rereadItem(r *run, inv siloapi.Inventory, item siloapi.Item, season *siloap
 	out.Files = slices.DeleteFunc(slices.Clone(inv.Files), func(f siloapi.Membership) bool { return f.ItemID == item.ID })
 	out.Files = append(out.Files, fresh.Files...)
 	out.Seasons, out.Refusals, out.Unmatched = maps.Clone(inv.Seasons), maps.Clone(inv.Refusals), maps.Clone(inv.Unmatched)
-	if out.Seasons == nil {
-		out.Seasons = map[string][]siloapi.Season{}
-	}
-	if out.Refusals == nil {
-		out.Refusals = map[string]string{}
-	}
-	if out.Unmatched == nil {
-		out.Unmatched = map[string][]siloapi.File{}
-	}
 	out.Seasons[item.ID] = fresh.Seasons[item.ID]
 	out.Refusals[item.ID] = fresh.Refusals[item.ID]
 	out.Unmatched[item.ID] = fresh.Unmatched[item.ID]
@@ -1643,21 +1631,15 @@ func matching(records []engine.Record, d destinations.Destination, id, audio str
 	return engine.Record{}, false
 }
 func blocked(records []engine.Record, d destinations.Destination) bool {
-	for _, r := range records {
-		if r.LocalPath == d.LocalPath && (r.Status == engine.Published || r.Status == engine.Pending || r.Status == engine.Stale || r.Status == engine.Protected || r.Status == engine.Removing) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(records, func(r engine.Record) bool {
+		return r.LocalPath == d.LocalPath && (r.Status == engine.Published || r.Status == engine.Pending || r.Status == engine.Stale || r.Status == engine.Protected || r.Status == engine.Removing)
+	})
 }
 
 func changedSelection(records []engine.Record, d destinations.Destination, id string) bool {
-	for _, r := range records {
-		if r.LibraryID == d.LibraryID && r.LocalPath == d.LocalPath && r.Status != engine.Failed && r.Status != engine.Removing && r.SourceID != id {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(records, func(r engine.Record) bool {
+		return r.LibraryID == d.LibraryID && r.LocalPath == d.LocalPath && r.Status != engine.Failed && r.Status != engine.Removing && r.SourceID != id
+	})
 }
 
 func reportObsolete(report *Report, records []engine.Record, dests []destinations.Destination, candidates []Candidate) {
@@ -1804,10 +1786,8 @@ func revalidate(ctx context.Context, api *siloapi.Client, c Config, old destinat
 			if e != nil {
 				return fmt.Errorf("%w: %v", errDestinationChanged, e)
 			}
-			for _, d := range dests {
-				if d == old {
-					return nil
-				}
+			if slices.Contains(dests, old) {
+				return nil
 			}
 		}
 	}

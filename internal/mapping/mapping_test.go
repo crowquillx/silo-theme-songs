@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"strings"
 	"testing"
 	"time"
 )
@@ -35,11 +34,7 @@ func TestJoJoCoursAndPrecedence(t *testing.T) {
 		if got.Status != Resolved {
 			t.Fatalf("season %d: %+v", tc.season, got)
 		}
-		ids := []string{}
-		for _, m := range got.Matches {
-			ids = append(ids, m.AniDBID)
-		}
-		if strings.Join(ids, ",") != tc.ids {
+		if ids := matchIDs(got); ids != tc.ids {
 			t.Fatalf("season %d: %v", tc.season, ids)
 		}
 	}
@@ -96,14 +91,12 @@ func TestAnimeListsJoJoOffsetsAndSpecials(t *testing.T) {
 		if got.Status != Resolved {
 			t.Fatalf("season %d: %+v", tc.season, got)
 		}
-		ids := []string{}
 		for _, m := range got.Matches {
-			ids = append(ids, m.AniDBID)
 			if !m.CoverageUnknown {
 				t.Fatalf("offset inferred as exact: %+v", m)
 			}
 		}
-		if strings.Join(ids, ",") != tc.ids {
+		if ids := matchIDs(got); ids != tc.ids {
 			t.Fatalf("season %d: %v", tc.season, ids)
 		}
 	}

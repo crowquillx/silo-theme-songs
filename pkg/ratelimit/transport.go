@@ -159,10 +159,7 @@ func fallback(status, failures int) time.Duration {
 	if status == http.StatusTooManyRequests || status == http.StatusForbidden {
 		return time.Minute
 	}
-	if failures > 6 {
-		failures = 6
-	}
-	base := FailureDelay << (failures - 1)
+	base := FailureDelay << (min(failures, 6) - 1)
 	return base + time.Duration(rand.Int63n(int64(base/4)+1))
 }
 

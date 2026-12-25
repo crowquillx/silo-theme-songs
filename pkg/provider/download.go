@@ -147,17 +147,11 @@ func (d *Downloader) limits() (int64, time.Duration) {
 	if max <= 0 {
 		max = 80 << 20
 	}
-	if max > 512<<20 {
-		max = 512 << 20
-	}
 	duration := d.MaxDuration
 	if duration <= 0 {
 		duration = 5 * time.Minute
 	}
-	if duration > 20*time.Minute {
-		duration = 20 * time.Minute
-	}
-	return max, duration
+	return min(max, 512<<20), min(duration, 20*time.Minute)
 }
 
 func (d *Downloader) Preflight(ctx context.Context, source Source) (ToolVersions, error) {
@@ -826,7 +820,7 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 	n := len(p)
 	if len(b.buf)+n > b.max {
 		b.overflow = true
-		p = p[:maxInt(0, b.max-len(b.buf))]
+		p = p[:max(0, b.max-len(b.buf))]
 	}
 	b.buf = append(b.buf, p...)
 	return n, nil
@@ -835,12 +829,6 @@ func (b *limitedBuffer) snapshot() ([]byte, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return append([]byte(nil), b.buf...), b.overflow
-}
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
 }
 
 func runBounded(ctx context.Context, cmd *exec.Cmd, dir string, maxSize int64, acceptedExitCodes ...int) error {

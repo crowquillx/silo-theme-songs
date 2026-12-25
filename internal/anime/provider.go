@@ -630,13 +630,13 @@ func (a *Adapter) Select(ctx context.Context, t pluginapp.Target) ([]pluginapp.C
 	for _, id := range override {
 		allowed[id] = true
 	}
-	out := make([]pluginapp.Candidate, 0, len(selected.Candidates))
+	out := make([]pluginapp.Candidate, 0, len(selected))
 	provenanceByID := map[int]string{}
 	for _, m := range mapped.Matches {
 		n, _ := strconv.Atoi(m.AniDBID)
 		provenanceByID[n] = m.Source
 	}
-	for _, c := range selected.Candidates {
+	for _, c := range selected {
 		id := fmt.Sprintf("animethemes-%d-%d", c.ThemeID, c.AudioID)
 		if len(override) > 0 && !allowed[id] {
 			continue

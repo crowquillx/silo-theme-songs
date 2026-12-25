@@ -17,15 +17,21 @@ func fixture(t *testing.T) (Policy, siloapi.Inventory, siloapi.Item) {
 	var files []siloapi.Membership
 	for i, name := range []string{"Season 01/a.mkv", "Season 02/b.mkv"} {
 		path := filepath.Join(show, name)
-		if e := os.MkdirAll(filepath.Dir(path), 0755); e != nil {
-			t.Fatal(e)
-		}
-		if e := os.WriteFile(path, []byte("video"), 0644); e != nil {
-			t.Fatal(e)
-		}
+		put(t, path, "video")
 		files = append(files, siloapi.Membership{File: siloapi.File{ID: name, LibraryID: "1", Path: path, ObservedRoot: show}, ItemID: "show", Kind: "series", Season: i + 1, SeasonID: name})
 	}
 	return Policy{AllowedRoots: []string{root}}, siloapi.Inventory{Library: siloapi.Library{ID: "1", Type: "series", Paths: []string{root}}, Files: files, Refusals: map[string]string{}}, siloapi.Item{ID: "show", Type: "series"}
+}
+
+// put writes a file and creates its folder.
+func put(t *testing.T, path, content string) {
+	t.Helper()
+	if e := os.MkdirAll(filepath.Dir(path), 0755); e != nil {
+		t.Fatal(e)
+	}
+	if e := os.WriteFile(path, []byte(content), 0644); e != nil {
+		t.Fatal(e)
+	}
 }
 func TestSeparateSeasonsAndUnknownVideo(t *testing.T) {
 	p, inv, item := fixture(t)
@@ -123,13 +129,8 @@ func TestFlatFallbackChecksAllSeriesCopies(t *testing.T) {
 	item := siloapi.Item{ID: "show", Type: "series"}
 	for i, copy := range []string{"Copy A", "Copy B"} {
 		owner := filepath.Join(root, copy)
-		if e := os.MkdirAll(owner, 0755); e != nil {
-			t.Fatal(e)
-		}
 		path := filepath.Join(owner, "episode.mkv")
-		if e := os.WriteFile(path, []byte("video"), 0644); e != nil {
-			t.Fatal(e)
-		}
+		put(t, path, "video")
 		inv.Files = append(inv.Files, siloapi.Membership{File: siloapi.File{ID: copy, LibraryID: "lib", Path: path, ObservedRoot: owner}, ItemID: item.ID, Kind: "series", Season: i + 1, Episode: 1})
 	}
 	p := Policy{AllowedRoots: []string{root}, FlatFallback: true}
@@ -165,12 +166,7 @@ func TestNestedEpisodeDirectoryHasOneEpisodeIdentity(t *testing.T) {
 			inv := siloapi.Inventory{Library: siloapi.Library{ID: "lib", Type: "series", Paths: []string{root}}, Refusals: map[string]string{}}
 			for i, dir := range tc.dirs {
 				path := filepath.Join(seasonPath, dir, string(rune('a'+i))+".mkv")
-				if e := os.MkdirAll(filepath.Dir(path), 0755); e != nil {
-					t.Fatal(e)
-				}
-				if e := os.WriteFile(path, []byte("video"), 0644); e != nil {
-					t.Fatal(e)
-				}
+				put(t, path, "video")
 				inv.Files = append(inv.Files, siloapi.Membership{File: siloapi.File{ID: path, LibraryID: "lib", Path: path, ObservedRoot: seasonPath}, ItemID: "show", Kind: "series", Season: 1, Episode: tc.episodes[i]})
 			}
 			p := Policy{AllowedRoots: []string{root}}
@@ -228,10 +224,7 @@ func TestSpecialsFolderIsSeasonZero(t *testing.T) {
 	p, inv, item := fixture(t)
 	show := filepath.Dir(filepath.Dir(inv.Files[0].Path))
 	path := filepath.Join(show, "Specials", "s0.mkv")
-	if e := os.MkdirAll(filepath.Dir(path), 0755); e != nil {
-		t.Fatal(e)
-	}
-	os.WriteFile(path, []byte("video"), 0644)
+	put(t, path, "video")
 	inv.Files = append(inv.Files, siloapi.Membership{File: siloapi.File{ID: "s0", LibraryID: "1", Path: path, ObservedRoot: show}, ItemID: "show", Kind: "series", Season: 0, SeasonID: "s0"})
 	d, e := p.Resolve(inv, item, &siloapi.Season{ID: "s0", Number: 0})
 	if e != nil || len(d) != 1 || filepath.Base(d[0].LocalPath) != "Specials" {
@@ -280,12 +273,7 @@ func TestFilesSiloSkipsAreNotUnknownVideos(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			p, inv, item := fixture(t)
 			path := filepath.Join(inv.Library.Paths[0], "Show", name)
-			if e := os.MkdirAll(filepath.Dir(path), 0755); e != nil {
-				t.Fatal(e)
-			}
-			if e := os.WriteFile(path, nil, 0644); e != nil {
-				t.Fatal(e)
-			}
+			put(t, path, "")
 			if _, e := p.Resolve(inv, item, nil); (e == nil) != accepted {
 				t.Fatalf("on disk: error = %v, want accepted = %v", e, accepted)
 			}
@@ -333,12 +321,7 @@ func TestOnlyVideosSiloCatalogsAreUnknown(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			p, inv, item := fixture(t)
 			path := filepath.Join(inv.Library.Paths[0], "Show", name)
-			if e := os.MkdirAll(filepath.Dir(path), 0755); e != nil {
-				t.Fatal(e)
-			}
-			if e := os.WriteFile(path, nil, 0644); e != nil {
-				t.Fatal(e)
-			}
+			put(t, path, "")
 			if _, e := p.Resolve(inv, item, nil); (e == nil) != accepted {
 				t.Fatalf("error = %v, want accepted = %v", e, accepted)
 			}
@@ -383,20 +366,10 @@ func TestFilesSiloIgnoresAreNotUnknownVideos(t *testing.T) {
 			p, inv, item := fixture(t)
 			lib := inv.Library.Paths[0]
 			path := filepath.Join(lib, "Show", tc.video)
-			if e := os.MkdirAll(filepath.Dir(path), 0755); e != nil {
-				t.Fatal(e)
-			}
-			if e := os.WriteFile(path, nil, 0644); e != nil {
-				t.Fatal(e)
-			}
+			put(t, path, "")
 			for name, content := range tc.ignores {
 				name = filepath.Join(lib, name)
-				if e := os.MkdirAll(filepath.Dir(name), 0755); e != nil {
-					t.Fatal(e)
-				}
-				if e := os.WriteFile(name, []byte(content), 0644); e != nil {
-					t.Fatal(e)
-				}
+				put(t, name, content)
 			}
 			if _, e := p.Resolve(inv, item, nil); (e == nil) != tc.accepted {
 				t.Fatalf("error = %v, want accepted = %v", e, tc.accepted)
@@ -408,18 +381,14 @@ func TestFilesSiloIgnoresAreNotUnknownVideos(t *testing.T) {
 // Themes in a folder Silo's ignore files exclude would never be found, so the
 // item is refused. Only regular files count as ignore files.
 func TestIgnoredOwnerIsRefused(t *testing.T) {
-	for name, refused := range map[string]bool{
-		".nomedia":      true,
-		"Show/.nomedia": true,
-		".ignore":       true,
-	} {
+	for _, name := range []string{".nomedia", "Show/.nomedia", ".ignore"} {
 		t.Run(name, func(t *testing.T) {
 			p, inv, item := fixture(t)
 			if e := os.WriteFile(filepath.Join(inv.Library.Paths[0], name), nil, 0644); e != nil {
 				t.Fatal(e)
 			}
-			if _, e := p.Resolve(inv, item, nil); (e != nil) != refused {
-				t.Fatalf("error = %v, want refused = %v", e, refused)
+			if _, e := p.Resolve(inv, item, nil); e == nil {
+				t.Fatal("accepted an ignored owner")
 			}
 		})
 	}
@@ -454,12 +423,7 @@ func TestIgnoreFilesAcrossNestedRootsAndMappings(t *testing.T) {
 		t.Fatal(e)
 	}
 	video := filepath.Join(local, "Shows", "Show", "Extras", "b.mkv")
-	if e := os.MkdirAll(filepath.Dir(video), 0755); e != nil {
-		t.Fatal(e)
-	}
-	if e := os.WriteFile(video, nil, 0644); e != nil {
-		t.Fatal(e)
-	}
+	put(t, video, "")
 	if _, e := p.Resolve(inv, item, nil); e != nil {
 		t.Fatalf("outer root's ignore file not applied: %v", e)
 	}
