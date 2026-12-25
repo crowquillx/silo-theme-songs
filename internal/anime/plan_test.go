@@ -11,7 +11,6 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/crowquillx/silo-theme-songs/pkg/pluginapp"
 	"github.com/crowquillx/silo-theme-songs/pkg/ratelimit"
@@ -62,11 +61,11 @@ func TestPlanLooksUpSeasonsTogether(t *testing.T) {
 			// Planning must not resolve anything against mapping data that
 			// the run has not updated yet, nor update it.
 			a.Plan(targets)
-			if len(asked) != 0 || !a.lastRefresh.IsZero() {
+			if len(asked) != 0 || !a.lastRefresh.IsZero() || a.mapping.HasSnapshots() {
 				t.Fatalf("planning had side effects: %v", asked)
 			}
 		}
-		a.lastRefresh = time.Now()
+		useSaved(a)
 		for _, target := range targets {
 			candidates, e := a.Select(context.Background(), target)
 			if e != nil {

@@ -49,17 +49,25 @@ type Query struct {
 	Episodes       []int
 	ManualAniDBIDs []string
 }
-type edge struct {
+
+// catalogSeason is one season as a catalog numbers it.
+type catalogSeason struct {
 	provider, id string
 	season       int
+}
+
+// edge is one span of a catalog season that an AniDB anime covers.
+type edge struct {
 	anidb, scope string
-	coverage     []Span
+	span         Span
 	unknown      bool
 }
 type Snapshot struct {
-	Source Source
-	edges  []edge
+	Source  Source
+	seasons map[catalogSeason][]edge
 }
+
+func (s *Snapshot) add(k catalogSeason, e edge) { s.seasons[k] = append(s.seasons[k], e) }
 
 func descriptor(raw string) (provider, id, scope string, err error) {
 	p := strings.Split(raw, ":")
@@ -167,7 +175,7 @@ func ParseAniBridge(data []byte) (*Snapshot, error) {
 	if meta.Schema != "3" && !strings.HasPrefix(meta.Schema, "3.") {
 		return nil, fmt.Errorf("unsupported AniBridge schema %q", meta.Schema)
 	}
-	out := &Snapshot{Source: Source{Name: "anibridge", Version: meta.Schema, SHA256: hash(data)}}
+	out := &Snapshot{Source: Source{Name: "anibridge", Version: meta.Schema, SHA256: hash(data)}, seasons: map[catalogSeason][]edge{}}
 	for src, raw := range top {
 		if strings.HasPrefix(src, "$") {
 			continue
@@ -249,7 +257,7 @@ func ParseAniBridge(data []byte) (*Snapshot, error) {
 						return nil, e
 					}
 				}
-				out.edges = append(out.edges, edge{provider, id, season, anidb, scope, []Span{span}, unknown})
+				out.add(catalogSeason{provider, id, season}, edge{anidb, scope, span, unknown})
 			}
 		}
 	}
@@ -292,7 +300,7 @@ func ParseAnimeLists(data []byte) (*Snapshot, error) {
 	if doc.XMLName.Local != "anime-list" {
 		return nil, errors.New("expected anime-list root")
 	}
-	out := &Snapshot{Source: Source{Name: "anime-lists", Version: "anime-lists-xml-v1", SHA256: hash(data)}}
+	out := &Snapshot{Source: Source{Name: "anime-lists", Version: "anime-lists-xml-v1", SHA256: hash(data)}, seasons: map[catalogSeason][]edge{}}
 	for _, a := range doc.Entries {
 		if !validID(a.AniDB) {
 			continue
@@ -330,7 +338,7 @@ func ParseAnimeLists(data []byte) (*Snapshot, error) {
 						end, e2 = start, nil
 					}
 					if e1 == nil && e2 == nil && e3 == nil && start > 0 && end >= start && start+off > 0 {
-						out.edges = append(out.edges, edge{p.provider, p.id, season, a.AniDB, scope, []Span{{First: start + off, Last: end + off}}, false})
+						out.add(catalogSeason{p.provider, p.id, season}, edge{a.AniDB, scope, Span{First: start + off, Last: end + off}, false})
 						if season == defaultSeason && scope == "R" {
 							addedDefault = true
 						}
@@ -344,7 +352,7 @@ func ParseAnimeLists(data []byte) (*Snapshot, error) {
 					ani, e1 := strconv.Atoi(parts[0])
 					target, e2 := strconv.Atoi(parts[1])
 					if e1 == nil && e2 == nil && ani > 0 && target > 0 {
-						out.edges = append(out.edges, edge{p.provider, p.id, season, a.AniDB, scope, []Span{{First: target, Last: target}}, false})
+						out.add(catalogSeason{p.provider, p.id, season}, edge{a.AniDB, scope, Span{First: target, Last: target}, false})
 						if season == defaultSeason && scope == "R" {
 							addedDefault = true
 						}
@@ -362,7 +370,7 @@ func ParseAnimeLists(data []byte) (*Snapshot, error) {
 					if first < 1 {
 						first = 1
 					}
-					out.edges = append(out.edges, edge{p.provider, p.id, season, a.AniDB, "R", []Span{{First: first, Open: true}}, true})
+					out.add(catalogSeason{p.provider, p.id, season}, edge{a.AniDB, "R", Span{First: first, Open: true}, true})
 				}
 			}
 		}
@@ -370,27 +378,30 @@ func ParseAnimeLists(data []byte) (*Snapshot, error) {
 	// Adjacent title-level offsets describe successive cours. Bound each
 	// open candidate at the next distinct catalog start. These inferred
 	// bounds remain marked uncertain rather than claiming exact membership.
-	for i := range out.edges {
-		e := &out.edges[i]
-		if !e.unknown || len(e.coverage) != 1 || !e.coverage[0].Open {
-			continue
-		}
-		start, next := e.coverage[0].First, 0
-		for _, other := range out.edges {
-			if other.provider != e.provider || other.id != e.id || other.season != e.season || other.anidb == e.anidb || len(other.coverage) == 0 {
-				continue
-			}
-			candidate := other.coverage[0].First
-			if candidate > start && (next == 0 || candidate < next) {
-				next = candidate
-			}
-		}
-		if next > start {
-			e.coverage[0].Last = next - 1
-			e.coverage[0].Open = false
-		}
+	for _, edges := range out.seasons {
+		boundOpen(edges)
 	}
 	return out, nil
+}
+
+// boundOpen ends each open span of one season before the next start of another
+// anime there.
+func boundOpen(season []edge) {
+	for i := range season {
+		e := &season[i]
+		if !e.unknown || !e.span.Open {
+			continue
+		}
+		next := 0
+		for _, other := range season {
+			if other.anidb != e.anidb && other.span.First > e.span.First && (next == 0 || other.span.First < next) {
+				next = other.span.First
+			}
+		}
+		if next > 0 {
+			e.span.Last, e.span.Open = next-1, false
+		}
+	}
 }
 
 type Resolver struct {
@@ -409,29 +420,13 @@ func (r *Resolver) WithAnimap(x *Animap) *Resolver {
 	return &out
 }
 func covers(s Span, ep int) bool { return ep >= s.First && (s.Open || ep <= s.Last) }
-func relevant(e edge, q Query) bool {
-	if e.provider != q.Provider || e.id != q.ID || e.season != q.Season {
-		return false
-	}
-	if len(q.Episodes) == 0 {
-		return true
-	}
-	for _, ep := range q.Episodes {
-		for _, s := range e.coverage {
-			if covers(s, ep) {
-				return true
-			}
-		}
-	}
-	return false
-}
 func resolveSnapshot(s *Snapshot, q Query, source string) Result {
 	if s == nil {
 		return Result{Status: Missing}
 	}
 	m := map[string]*Match{}
-	for _, e := range s.edges {
-		if !relevant(e, q) {
+	for _, e := range s.seasons[catalogSeason{q.Provider, q.ID, q.Season}] {
+		if len(q.Episodes) > 0 && !slices.ContainsFunc(q.Episodes, func(ep int) bool { return covers(e.span, ep) }) {
 			continue
 		}
 		key := e.anidb + ":" + e.scope
@@ -440,7 +435,7 @@ func resolveSnapshot(s *Snapshot, q Query, source string) Result {
 			hit = &Match{AniDBID: e.anidb, Scope: e.scope, Source: source}
 			m[key] = hit
 		}
-		hit.Coverage = append(hit.Coverage, e.coverage...)
+		hit.Coverage = append(hit.Coverage, e.span)
 		hit.CoverageUnknown = hit.CoverageUnknown || e.unknown
 	}
 	out := Result{Status: Missing, Provenance: s.Source}

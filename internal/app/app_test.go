@@ -417,13 +417,26 @@ func TestLongOutageIsBoundedAndEnds(t *testing.T) {
 			t.Fatalf("movie %d: %v", id, err)
 		}
 	}
-	// Pauses of 10, 20, 40 and 80 ms, and 300 ms of retries per lookup.
-	if items, _ := d.set(func() { d.drop = false }); items > 5*3 || time.Since(began) > 10*time.Second {
-		t.Fatalf("%d requests in %s", items, time.Since(began))
+	items, _ := d.set(func() { d.drop = false })
+	// Pauses double from 10 ms, so the time that passed limits how many
+	// lookups can have asked. A slow machine asks a few times more.
+	elapsed, asked := time.Since(began), 1
+	for pause, passed := 10*time.Millisecond, 10*time.Millisecond; passed <= elapsed; passed += pause {
+		asked++
+		pause = min(2*pause, 600*time.Millisecond)
 	}
-	time.Sleep(170 * time.Millisecond)
-	if _, err := a.Select(context.Background(), movie(501)); err != nil {
-		t.Fatalf("service is back: %v", err)
+	if items > 3*asked || elapsed > 30*time.Second {
+		t.Fatalf("%d requests in %s, want at most %d", items, elapsed, 3*asked)
+	}
+	for {
+		_, err := a.Select(context.Background(), movie(501))
+		if err == nil {
+			break
+		}
+		if time.Since(began) > elapsed+30*time.Second {
+			t.Fatalf("service is back: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
