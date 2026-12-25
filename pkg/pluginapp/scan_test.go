@@ -2,6 +2,7 @@ package pluginapp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -338,4 +339,93 @@ func TestThemeAddedAroundConfirmIsPreserved(t *testing.T) {
 			t.Fatalf("added during %s: %d downloads, %d confirmed: %+v", when, p.calls.Load(), p.confirms, r.Rows)
 		}
 	}
+}
+
+// Later seasons are reported as the folders are after a download, also when
+// the download failed and nothing was published.
+func TestFolderChangedDuringDownloadIsReportedForNextSeason(t *testing.T) {
+	for name, tc := range folderChanges {
+		for _, fetchErr := range []error{nil, errors.New("no audio")} {
+			t.Run(fmt.Sprint(name, " ", fetchErr), func(t *testing.T) {
+				ctx := context.Background()
+				silo := newFakeSilo(t, "series")
+				show := silo.addSeries("series:1", "Show", "100")
+				// Season 2 needs no download, so only the scan speaks for it.
+				if err := os.WriteFile(filepath.Join(silo.addSeason(show, 2), "theme.mp3"), []byte("mine"), 0644); err != nil {
+					t.Fatal(err)
+				}
+				anime := &fakeProvider{claims: map[string]bool{"series:1": true}, staged: stagedAudio(t), fetchErr: fetchErr}
+				anime.onFetch = func() {
+					if err := tc.change(show.dir); err != nil {
+						t.Error(err)
+					}
+				}
+				s, cfg := newTestServer(t, silo, &fakeProvider{}, anime)
+				if err := s.ConfigureLocal(ctx, cfg); err != nil {
+					t.Fatal(err)
+				}
+				r := s.Execute(ctx, "sync", nil)
+				if anime.calls.Load() != 1 || r.Downloaded != 0 || rowsWith(r, 2, tc.action, tc.reason) != 1 {
+					t.Fatalf("season 2 is not %s with %q: %+v", tc.action, tc.reason, r.Rows)
+				}
+			})
+		}
+	}
+}
+
+// A link known to be dead needs no new folder read when nothing would be
+// asked about it. If it is still to be confirmed, a changed folder stops that
+// request too.
+func TestDeadLinkAfterFolderChange(t *testing.T) {
+	for _, confirms := range []bool{false, true} {
+		s, cfg, links, silo := deadLinkServer(t)
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		dir := silo.addMovie("m3", "Movie 3").dir
+		links.links["m3"], links.fails["lost"] = "lost", goneVideo()
+		change := func() {}
+		var p Provider = &selectHook{links, func(target Target) {
+			if target.Item.ID == "m3" {
+				change()
+			}
+		}}
+		if !confirms {
+			// Hides Confirm.
+			p = struct{ Provider }{p}
+		}
+		s, _ = newTestServer(t, silo, p, nil)
+		if err := s.ConfigureLocal(context.Background(), cfg); err != nil {
+			t.Fatal(err)
+		}
+		if r := syncOnce(s); rowOf(t, r, "m3").Action != "download_failed" || links.took() != "gone good lost" {
+			t.Fatalf("first run: %+v", r.Rows)
+		}
+		change = func() {
+			if err := os.WriteFile(filepath.Join(dir, "new.mkv"), nil, 0644); err != nil {
+				t.Error(err)
+			}
+		}
+		before := links.confirms
+		row := rowOf(t, syncOnce(s), "m3")
+		want, reason, asked := "download_failed", "removed or is private", 0
+		if confirms {
+			// Movie 1 is confirmed; its folder did not change.
+			want, reason, asked = "refused", "unknown video", 1
+		}
+		if row.Action != want || !strings.Contains(row.Reason, reason) || links.took() != "" || links.confirms != before+asked {
+			t.Fatalf("confirms %v: %d confirmed, %+v", confirms, links.confirms-before, row)
+		}
+	}
+}
+
+// selectHook runs onSelect before a link is selected.
+type selectHook struct {
+	*linkProvider
+	onSelect func(Target)
+}
+
+func (p *selectHook) Select(ctx context.Context, t Target) ([]Candidate, error) {
+	p.onSelect(t)
+	return p.linkProvider.Select(ctx, t)
 }
