@@ -213,3 +213,46 @@ func TestRemovalUsesFilesReadAgain(t *testing.T) {
 		t.Fatalf("%d reads, %v: %+v", reads, files, r)
 	}
 }
+
+// changingProvider runs onConfirm while a link is confirmed.
+type changingProvider struct {
+	lookupProvider
+	onConfirm func()
+}
+
+func (p *changingProvider) Confirm(ctx context.Context, t Target, c Candidate) (Candidate, error) {
+	p.onConfirm()
+	return p.lookupProvider.Confirm(ctx, t, c)
+}
+
+// A theme the user adds after the scan is seen before the link is confirmed,
+// and one added while a link is replaced is seen before the download.
+func TestThemeAddedAroundConfirmIsPreserved(t *testing.T) {
+	for _, when := range []string{"select", "confirm"} {
+		ctx := context.Background()
+		silo := newFakeSilo(t, "movies")
+		dir := silo.addMovie("1", "Movie").dir
+		add := func() {
+			if err := os.WriteFile(filepath.Join(dir, "theme.mp3"), []byte("mine"), 0644); err != nil {
+				t.Error(err)
+			}
+		}
+		p := &changingProvider{onConfirm: func() {}}
+		p.staged, p.current = stagedAudio(t), &Candidate{ID: "new", Title: "Movie", Extension: "ogg"}
+		confirms := 1
+		if when == "select" {
+			p.onSelect = func(Target) { add() }
+			confirms = 0
+		} else {
+			p.onConfirm = add
+		}
+		s, cfg := newTestServer(t, silo, p, nil)
+		if err := s.ConfigureLocal(ctx, cfg); err != nil {
+			t.Fatal(err)
+		}
+		r := s.Execute(ctx, "sync", nil)
+		if !hasAction(r.Rows, "preserved") || p.calls.Load() != 0 || p.confirms != confirms {
+			t.Fatalf("added during %s: %d downloads, %d confirmed: %+v", when, p.calls.Load(), p.confirms, r.Rows)
+		}
+	}
+}
