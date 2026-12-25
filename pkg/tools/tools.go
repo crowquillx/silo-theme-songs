@@ -100,7 +100,11 @@ func (m *Manager) YTDLP(ctx context.Context) (string, error) {
 	if !due {
 		return m.ytdlpPath(st.YTDLP), nil
 	}
-	version, err := m.installYTDLP(ctx, st.YTDLP)
+	current := st.YTDLP
+	if !installed {
+		current = ""
+	}
+	version, err := m.installYTDLP(ctx, current)
 	if err != nil {
 		st.FailedAt = now
 		m.save(st)
@@ -110,7 +114,7 @@ func (m *Manager) YTDLP(ctx context.Context) (string, error) {
 		}
 		return "", fmt.Errorf("install yt-dlp: %w", err)
 	}
-	if version != st.YTDLP {
+	if version != current {
 		m.logger().Info("installed yt-dlp", "version", version, "previous", st.YTDLP, "dir", m.Dir)
 	}
 	m.stale = false
