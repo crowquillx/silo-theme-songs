@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strings"
 	"sync"
 	"time"
 
@@ -25,51 +24,84 @@ type dbEntry struct {
 	used    time.Time
 }
 
-// ThemerrDB is a bounded, in-memory exact TMDB lookup client. A new process
-// starts with an empty cache; callers persist chosen URLs in their own state.
+// ThemerrDB is an exact TMDB lookup client with a bounded in-memory cache.
+// With StateDir set it also keeps answers on disk; see themerrdb_saved.go.
 type ThemerrDB struct {
 	BaseURL     string // empty uses the official endpoint; HTTP only for loopback tests
 	Client      *http.Client
 	PositiveTTL time.Duration
 	NegativeTTL time.Duration
 	MaxEntries  int
+	// StateDir is where known theme URLs and the published index are saved.
+	// Empty asks ThemerrDB for every ID the memory cache does not hold.
+	StateDir string
+	// RecheckEveryRun asks again for saved URLs that are hours old instead of
+	// about a week old, so a changed theme is found by the next run.
+	RecheckEveryRun bool
+	// ProbeDelay is the pause after a failed lookup; it doubles with each
+	// further one. 0 means 15 seconds.
+	ProbeDelay time.Duration
 
 	mu    sync.Mutex
 	cache map[string]dbEntry
+
+	saved savedAnswers
 }
 
 func (d *ThemerrDB) Lookup(ctx context.Context, kind Kind, tmdbID string) (string, error) {
 	if (kind != TV && kind != Movie) || !numericID.MatchString(tmdbID) {
 		return "", &Error{MissingID, "themerrdb"}
 	}
-	key := string(kind) + "/" + tmdbID
-	now := time.Now()
-	d.mu.Lock()
-	if entry, ok := d.cache[key]; ok && now.Before(entry.expires) {
-		entry.used = now
-		d.cache[key] = entry
-		d.mu.Unlock()
-		if entry.code != "" {
-			return "", &Error{entry.code, "themerrdb"}
-		}
-		return entry.url, nil
+	if d.StateDir != "" {
+		return d.lookupSaved(ctx, kind, tmdbID, false)
 	}
-	d.mu.Unlock()
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
+	if entry, ok := d.cached(kind, tmdbID); ok {
+		return entry.answer()
+	}
+	return d.ask(ctx, kind, tmdbID)
+}
+
+func dbKey(kind Kind, tmdbID string) string { return string(kind) + "/" + tmdbID }
+
+func dbFolder(kind Kind) string {
+	if kind == Movie {
+		return "movies"
+	}
+	return "tv_shows"
+}
+
+func (e dbEntry) answer() (string, error) {
+	if e.code != "" {
+		return "", &Error{e.code, "themerrdb"}
+	}
+	return e.url, nil
+}
+
+// cached returns an answer from this process that is still current.
+func (d *ThemerrDB) cached(kind Kind, tmdbID string) (dbEntry, bool) {
+	key, now := dbKey(kind, tmdbID), time.Now()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	entry, ok := d.cache[key]
+	if !ok || !now.Before(entry.expires) {
+		return dbEntry{}, false
+	}
+	entry.used = now
+	d.cache[key] = entry
+	return entry, true
+}
+
+// endpoint returns the URL of a published file and a client that paces
+// requests to it.
+func (d *ThemerrDB) endpoint(path string) (*url.URL, *http.Client, error) {
 	base := d.BaseURL
 	if base == "" {
 		base = defaultDBURL
 	}
 	u, err := url.Parse(base)
 	if err != nil || u.Host == "" || (u.Scheme != "https" && !(u.Scheme == "http" && isLoopback(u.Hostname()))) || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return "", &Error{Malformed, "themerrdb endpoint"}
+		return nil, nil, &Error{Malformed, "themerrdb endpoint"}
 	}
-	path := "tv_shows"
-	if kind == Movie {
-		path = "movies"
-	}
-	endpoint := strings.TrimRight(base, "/") + "/" + path + "/themoviedb/" + tmdbID + ".json"
 	client := d.Client
 	if client == nil {
 		client = &http.Client{Timeout: 10 * time.Second}
@@ -80,16 +112,32 @@ func (d *ThemerrDB) Lookup(ctx context.Context, kind Kind, tmdbID string) (strin
 		copyClient.Timeout = 15 * time.Second
 	}
 	copyClient.CheckRedirect = func(req *http.Request, via []*http.Request) error { return http.ErrUseLastResponse }
+	return u.JoinPath(path), &copyClient, nil
+}
+
+func dbRequest(ctx context.Context, u *url.URL) *http.Request {
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", ratelimit.UserAgent)
+	return req
+}
+
+// ask looks one ID up at ThemerrDB and keeps the answer in memory.
+func (d *ThemerrDB) ask(ctx context.Context, kind Kind, tmdbID string) (string, error) {
+	key := dbKey(kind, tmdbID)
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	u, client, err := d.endpoint(dbFolder(kind) + "/themoviedb/" + tmdbID + ".json")
+	if err != nil {
+		return "", err
+	}
 	var value string
 	var code Code
 	for attempt := 0; attempt < 3; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-		req.Header.Set("Accept", "application/json")
-		req.Header.Set("User-Agent", ratelimit.UserAgent)
-		resp, e := copyClient.Do(req)
+		resp, e := client.Do(dbRequest(ctx, u))
 		if ctx.Err() != nil {
 			if resp != nil {
 				resp.Body.Close()
@@ -105,7 +153,8 @@ func (d *ThemerrDB) Lookup(ctx context.Context, kind Kind, tmdbID string) (strin
 			value, code = parseDBResponse(resp)
 			resp.Body.Close()
 		}
-		if code != Transient || attempt == 2 {
+		// An answer cut short is not worth asking for again right away.
+		if code != Transient || attempt == 2 || e == nil && resp.StatusCode == http.StatusOK {
 			break
 		}
 		if ratelimit.Waiting(ctx, u) {
@@ -165,23 +214,35 @@ func (d *ThemerrDB) Lookup(ctx context.Context, kind Kind, tmdbID string) (strin
 	return value, nil
 }
 
-func parseDBResponse(resp *http.Response) (string, Code) {
+// readDBResponse returns the body of a successful answer of at most max bytes.
+func readDBResponse(resp *http.Response, max int64) ([]byte, Code) {
 	switch resp.StatusCode {
 	case http.StatusNotFound, http.StatusGone:
-		return "", Absent
+		return nil, Absent
 	case http.StatusOK:
 	default:
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 || resp.StatusCode >= 300 && resp.StatusCode < 400 {
-			return "", Transient
+			return nil, Transient
 		}
-		return "", Malformed
+		return nil, Malformed
 	}
-	if resp.ContentLength > 128*1024 {
-		return "", Malformed
+	if resp.ContentLength > max {
+		return nil, Malformed
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 128*1024+1))
-	if err != nil || len(data) > 128*1024 {
-		return "", Malformed
+	data, err := io.ReadAll(io.LimitReader(resp.Body, max+1))
+	if err != nil {
+		return nil, Transient
+	}
+	if int64(len(data)) > max {
+		return nil, Malformed
+	}
+	return data, ""
+}
+
+func parseDBResponse(resp *http.Response) (string, Code) {
+	data, code := readDBResponse(resp, 128*1024)
+	if code != "" {
+		return "", code
 	}
 	var obj map[string]json.RawMessage
 	if json.Unmarshal(data, &obj) != nil || obj == nil {

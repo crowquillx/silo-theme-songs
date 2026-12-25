@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/crowquillx/silo-theme-songs/pkg/destinations"
@@ -46,4 +47,27 @@ func existingAudio(d destinations.Destination, records []engine.Record) string {
 		}
 	}
 	return ""
+}
+
+// userAudio returns why each folder keeps the audio it has, or nil unless
+// every folder holds audio and none holds a managed theme. A managed theme
+// still needs its source looked up, to report one that changed.
+func userAudio(store *engine.Engine, dests []destinations.Destination) []string {
+	var reasons []string
+	for _, d := range dests {
+		reason := existingAudio(d, nil)
+		if reason == "" {
+			return nil
+		}
+		reasons = append(reasons, reason)
+	}
+	if len(reasons) == 0 {
+		return nil
+	}
+	for _, r := range store.Records() {
+		if r.Status != engine.Failed && slices.ContainsFunc(dests, func(d destinations.Destination) bool { return d.LocalPath == r.LocalPath }) {
+			return nil
+		}
+	}
+	return reasons
 }

@@ -113,7 +113,8 @@ func (e *Engine) MarkStale(dest destinations.Destination) error {
 }
 
 // Check verifies all managed files for an owner. Every run uses it, including
-// runs that download nothing.
+// runs that download nothing, so it does not read a theme again while its
+// metadata is unchanged. Call SaveStamps after the last check.
 func (e *Engine) Check(ctx context.Context, dest destinations.Destination) ([]Record, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -144,7 +145,11 @@ func (e *Engine) Check(ctx context.Context, dest destinations.Destination) ([]Re
 			continue
 		}
 		if r.Status != Failed && r.Status != Pending && r.Status != Removing {
-			if err := verifyRecord(owner, r); err != nil {
+			verify := e.verifyStamped
+			if r.Status == Protected {
+				verify = verifyRecord
+			}
+			if err := verify(owner, r); err != nil {
 				r.Status = Protected
 				r.Updated = time.Now().UTC()
 				e.state.Records[i] = r
@@ -265,24 +270,34 @@ func (e *Engine) Restore(ctx context.Context, owner destinations.Destination) (i
 	return count, nil
 }
 
+// verifyRecord reads a theme in full and compares it with its record.
 func verifyRecord(owner *os.Root, r Record) error {
-	theme, err := owner.OpenRoot("theme-music")
-	if err != nil {
-		return err
-	}
-	defer theme.Close()
-	info, err := theme.Lstat(r.Filename)
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() || info.Size() != r.Size {
-		return fmt.Errorf("managed theme changed: %s", r.Filename)
-	}
-	f, err := theme.Open(r.Filename)
+	f, err := openTheme(owner, r)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
+	return verifyContent(f, r)
+}
+
+// openTheme opens a record's file if it still is a regular file of that size.
+func openTheme(owner *os.Root, r Record) (*os.File, error) {
+	theme, err := owner.OpenRoot("theme-music")
+	if err != nil {
+		return nil, err
+	}
+	defer theme.Close()
+	info, err := theme.Lstat(r.Filename)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() != r.Size {
+		return nil, fmt.Errorf("managed theme changed: %s", r.Filename)
+	}
+	return theme.Open(r.Filename)
+}
+
+func verifyContent(f *os.File, r Record) error {
 	hash, n, err := checksumReader(f)
 	if err != nil || n != r.Size || hash != r.Checksum {
 		return errors.New("managed theme checksum changed")

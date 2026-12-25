@@ -75,13 +75,15 @@ func (c *Client) readAhead(ctx context.Context, keys []int) bool {
 	}
 	for {
 		ids, joined := c.fillBatch(keys, limit)
-		if joined == 0 || c.throttled(ctx) || !c.spend() {
+		if len(joined) == 0 || c.throttled(ctx) || !c.spend() {
 			return false
 		}
 		answers, e := c.lookupBatch(ctx, ids, true)
 		if e == nil {
 			c.store(answers, true)
-			a.pending = slices.Delete(a.pending, 0, joined)
+			for _, i := range slices.Backward(joined) {
+				a.pending = slices.Delete(a.pending, i, i+1)
+			}
 			return true
 		}
 		if errors.Is(e, errThrottled) || ctx.Err() != nil {
@@ -92,20 +94,21 @@ func (c *Client) readAhead(ctx context.Context, keys []int) bool {
 		if len(ids) > smallAheadSize {
 			limit = smallAheadSize
 		}
-		for i := range a.pending[:joined] {
+		for _, i := range joined {
 			a.pending[i].limit = limit
 		}
 	}
 }
 
 // fillBatch returns the IDs of keys and of the first pending lookups that fit
-// a batch of limit IDs, without those already answered, and how many pending
-// lookups joined.
-func (c *Client) fillBatch(keys []int, limit int) (ids []int, joined int) {
+// a batch of limit IDs, without those already answered, and the positions of
+// the pending lookups that joined. It passes over a lookup that cannot share
+// this batch: the run may never ask for it, and it must not hold up the rest.
+func (c *Client) fillBatch(keys []int, limit int) (ids, joined []int) {
 	a := &c.ahead
 	ids = c.unanswered(keys)
-	for {
-		if joined == len(a.pending) {
+	for i := 0; len(ids) < limit; {
+		if i == len(a.pending) {
 			next := a.next()
 			if len(next) == 0 {
 				return ids, joined
@@ -114,24 +117,29 @@ func (c *Client) fillBatch(keys []int, limit int) (ids []int, joined int) {
 			slices.Sort(next)
 			a.pending = append(a.pending, planned{slices.Compact(next), aheadSize})
 		}
-		p := a.pending[joined]
+		p := a.pending[i]
 		var more []int
 		for _, id := range c.unanswered(p.ids) {
 			if !slices.Contains(ids, id) {
 				more = append(more, id)
 			}
 		}
-		if len(more) == 0 {
+		switch {
+		case len(more) == 0:
 			// Answered already, or by this batch.
-			a.pending = slices.Delete(a.pending, joined, joined+1)
-			continue
-		}
-		if len(ids)+len(more) > min(limit, p.limit) {
+			a.pending = slices.Delete(a.pending, i, i+1)
+		case len(ids)+len(more) > p.limit || len(more) >= limit:
+			i++
+		case len(ids)+len(more) > limit:
 			return ids, joined
+		default:
+			ids = append(ids, more...)
+			joined = append(joined, i)
+			limit = min(limit, p.limit)
+			i++
 		}
-		ids = append(ids, more...)
-		joined++
 	}
+	return ids, joined
 }
 
 func (c *Client) unanswered(ids []int) []int {
