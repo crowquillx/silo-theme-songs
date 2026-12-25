@@ -16,6 +16,10 @@ import (
 // this API key, because it predates the listing or the key may not read paths.
 var ErrNoListing = errors.New("Silo does not offer its catalog listing with file paths to this API key")
 
+// ErrSiloDown means a library was given up on because Silo limits requests or
+// stopped answering, so another try soon may get further.
+var ErrSiloDown = errors.New("Silo is unavailable")
+
 // listedItem is a movie, series or episode in Silo's administrator listing.
 type listedItem struct {
 	ID       string `json:"content_id"`
@@ -171,13 +175,17 @@ func (c *Client) ListedInventory(ctx context.Context, lib Library, progress func
 // ReadListed returns a function that reads one item of a listed inventory in
 // full and replaces what the listing said about it. These reads are spread over
 // a run that may take hours, so an item that fails for any reason of its own,
-// such as having left the library since, moves to Unread. An error means Silo
-// limits requests or that too many reads in a row failed, and ends the library.
+// such as having left the library since, moves to Unread. An error ends the
+// library: ErrSiloDown when Silo limits requests or does not answer, or another
+// one when too many items fail although it does.
 //
 // For the same reason, nothing compares the files of one read with another's. A
 // file that moved between items stays with both, so its folder is refused.
 func (c *Client) ReadListed(ctx context.Context, inv *Inventory) func(Item) error {
-	inRow := 0
+	// broken counts the reads that failed since the last one that did not. An
+	// item that needs nothing is not read, so these can be far apart and say
+	// little about Silo itself.
+	broken := 0
 	return func(item Item) error {
 		full := newInventory(inv.Library)
 		e := c.addItem(ctx, &full, item.ID, map[string]bool{})
@@ -188,24 +196,34 @@ func (c *Client) ReadListed(ctx context.Context, inv *Inventory) func(Item) erro
 			var failed *RequestError
 			switch {
 			case !errors.As(e, &failed):
+				// Silo answered, but not consistently.
 				failed = &RequestError{Err: e}
-				inRow = 0
+				broken = 0
 			case failed.Status == http.StatusTooManyRequests:
-				return e
+				return fmt.Errorf("%w: %w", ErrSiloDown, e)
 			case failed.Status == http.StatusNotFound:
-				failed.Err = errors.New("no longer in Silo as it was when the run started (HTTP 404)")
+				failed.Err = errors.New("Silo no longer finds it as it was when the run started (HTTP 404)")
+				broken++
 			default:
-				inRow++
+				broken++
 			}
 			full = newInventory(inv.Library)
 			full.Unread = []Unread{{ID: item.ID, Title: item.Title, Err: failed}}
 			inv.replace(item.ID, full)
-			if inRow == maxUnreadInRow {
-				return fmt.Errorf("%d items in a row could not be read, the last with: %w", inRow, e)
+			if broken == 0 || broken%maxUnreadInRow != 0 {
+				return nil
+			}
+			if _, e := c.Libraries(ctx); ctx.Err() != nil {
+				return ctx.Err()
+			} else if e != nil {
+				return fmt.Errorf("%w: %d item reads failed, and then: %w", ErrSiloDown, broken, e)
+			}
+			if broken >= maxBroken {
+				return fmt.Errorf("%d item reads failed one after another, the last with: %w", broken, e)
 			}
 			return nil
 		}
-		inRow = 0
+		broken = 0
 		inv.replace(item.ID, full)
 		return nil
 	}

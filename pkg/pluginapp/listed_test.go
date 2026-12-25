@@ -519,8 +519,9 @@ func TestSiloFailsDuringDownload(t *testing.T) {
 		reason         string
 	}{
 		"rate limit": {http.StatusTooManyRequests, 0, "rate limit"},
-		"down":       {http.StatusInternalServerError, 10, "10 items in a row"},
-		"refused":    {http.StatusForbidden, 10, "10 items in a row"},
+		"down":       {http.StatusInternalServerError, 10, "10 item reads failed"},
+		"refused":    {http.StatusForbidden, 10, "10 item reads failed"},
+		"proxy":      {http.StatusNotFound, 10, "10 item reads failed"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -554,6 +555,70 @@ func TestSiloFailsDuringDownload(t *testing.T) {
 				t.Fatalf("next run %+v", r)
 			}
 		})
+	}
+}
+
+// Items that are settled are not read, so broken items far apart look like
+// failures in a row. They cost only themselves while Silo answers otherwise.
+func TestBrokenItemsApart(t *testing.T) {
+	silo := newFakeSilo(t, "movies")
+	silo.broken = map[string]int{}
+	for i := range 11 {
+		id := string(rune('a' + i))
+		silo.addMovie("broken:"+id, id+" broken")
+		silo.broken["broken:"+id] = http.StatusInternalServerError
+		silo.addMovie("movie:"+id, id+" movie")
+		silo.write(id + " movie/theme.mp3")
+	}
+	silo.addMovie("movie:new", "new")
+	s, cfg := newTestServer(t, silo, &fakeProvider{staged: stagedAudio(t)}, nil)
+	if err := s.ConfigureLocal(context.Background(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	r := s.Execute(context.Background(), "sync", nil)
+	saved, err := readSchedule(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Downloaded != 1 || strings.Count(actions(r), "read_failed") != 11 || !r.Partial || saved.LastFullRun.IsZero() || len(saved.Known["lib"]) != 12 {
+		t.Errorf("known %v, report %+v", saved, r)
+	}
+	// They are new to every later run, which must reach the other new items.
+	silo.addMovie("movie:newer", "newer")
+	silo.broken["broken:a"] = http.StatusForbidden
+	r = s.Execute(context.Background(), "sync", map[string][]string{"lib": {"broken:a", "broken:b", "movie:newer"}})
+	if got := actions(r); got != "broken:a read_failed, broken:b read_failed, newer downloaded" {
+		t.Fatalf("run for new items: %s, errors %v", got, r.Errors)
+	}
+}
+
+// A run that Silo's outage cut short is repeated within the hour, but not so
+// that the repeats download more than the limit.
+func TestRepeatedRunsKeepDownloadLimit(t *testing.T) {
+	for limit, counted := range map[int]bool{0: false, 2: true} {
+		silo := newFakeSilo(t, "movies")
+		for i := range 15 {
+			id := string(rune('a' + i))
+			silo.addMovie("movie:"+id, "Movie "+id)
+		}
+		silo.served = func(path string) {
+			if path == "/catalog/items/movie:b" {
+				silo.failed = "/*"
+			}
+		}
+		s, cfg := newTestServer(t, silo, &fakeProvider{staged: stagedAudio(t)}, nil)
+		cfg.MaxDownloads = limit
+		if err := s.ConfigureLocal(context.Background(), cfg); err != nil {
+			t.Fatal(err)
+		}
+		r := s.Execute(context.Background(), "sync", nil)
+		saved, err := readSchedule(cfg.StateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Downloaded != 1 || !strings.Contains(strings.Join(r.Errors, "\n"), "rest of its items were not checked") || saved.LastFullRun.IsZero() == counted {
+			t.Errorf("limit %d: last full run %v, report %+v", limit, saved.LastFullRun, r)
+		}
 	}
 }
 

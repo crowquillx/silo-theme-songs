@@ -724,9 +724,11 @@ func (s *Server) Execute(ctx context.Context, mode string, only map[string][]str
 	// The fix is a setting outside Silo, so the run does not count as the
 	// day's full run and the next hourly check tries again.
 	unwritable := false
-	// unfinished marks a run that gave up on a library between its items. It
-	// does not count as the day's full run either, so that the items it did
-	// not reach wait an hour instead of a day.
+	// unfinished marks a run that gave up on a library between its items
+	// because Silo became unavailable. It does not count as the day's full
+	// run either, so that the items it did not reach wait an hour instead of
+	// a day. With a download limit it counts once it has downloaded anything:
+	// the repeats would add up to more than the limit.
 	unfinished := false
 	for _, lib := range selected {
 		if only != nil && only[lib.ID] == nil {
@@ -788,7 +790,7 @@ func (s *Server) Execute(ctx context.Context, mode string, only map[string][]str
 			checked := "none of its items were checked"
 			if listed {
 				checked = "the rest of its items were not checked"
-				unfinished = true
+				unfinished = unfinished || errors.Is(err, siloapi.ErrSiloDown)
 				reportUnread(&report, inv, row, problem)
 			}
 			report.Rows = slices.Insert(report.Rows, row, Row{Item: lib.Name, Action: "refused", Reason: err.Error()})
@@ -812,6 +814,9 @@ func (s *Server) Execute(ctx context.Context, mode string, only map[string][]str
 				report.notice(text)
 			}
 		}
+	}
+	if cfg.MaxDownloads > 0 && report.Downloaded > 0 {
+		unfinished = false
 	}
 	if mode == "sync" && report.State != "prerequisite_failed" && !((unwritable || unfinished) && only == nil) {
 		var libIDs []string

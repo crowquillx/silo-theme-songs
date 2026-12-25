@@ -260,6 +260,10 @@ const (
 	// maxUnreadInRow is how many items in a row may fail before a library
 	// read gives up, since then Silo itself is likely unavailable.
 	maxUnreadInRow = 10
+	// maxBroken is how many item reads ReadListed lets fail, with none that
+	// works in between, while Silo answers otherwise. Each can take a minute
+	// or more.
+	maxBroken = 100
 )
 
 // RequestError is a failed read of one Silo API endpoint.
@@ -535,19 +539,22 @@ func (c *Client) ItemIDs(ctx context.Context, lib Library) ([]string, error) {
 }
 
 // InventoryItems reads the listed items of a library and reports each item
-// read. Unknown IDs fail the read; items that fail for a transient reason are
-// listed as unread.
+// read. Items that fail are listed as unread, as ReadListed does: one that fails
+// every time is new to each run, so it must not end them all.
 func (c *Client) InventoryItems(ctx context.Context, lib Library, ids []string, progress func(done, total int)) (Inventory, error) {
 	inv := newInventory(lib)
 	if !Eligible(lib) {
 		return inv, errors.New("unsupported library kind")
 	}
-	read := c.itemReader(ctx, &inv)
+	for _, id := range ids {
+		inv.Items = append(inv.Items, Item{ID: id})
+	}
+	read := c.ReadListed(ctx, &inv)
 	for i, id := range ids {
 		if progress != nil {
 			progress(i, len(ids))
 		}
-		if e := read(id, ""); e != nil {
+		if e := read(Item{ID: id}); e != nil {
 			return inv, e
 		}
 	}

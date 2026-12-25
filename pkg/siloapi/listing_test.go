@@ -2,6 +2,7 @@ package siloapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -156,6 +157,45 @@ func TestCanList(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 		}
 		s.Close()
+	}
+}
+
+// Failing reads of single items end the library only when Silo fails otherwise
+// too, or when there are very many.
+func TestReadListedGivesUp(t *testing.T) {
+	for name, tc := range map[string]struct {
+		item, other int // what they answer
+		reads       int
+		down        bool
+	}{
+		"items refused":       {http.StatusForbidden, http.StatusOK, maxBroken, false},
+		"items gone":          {http.StatusNotFound, http.StatusOK, maxBroken, false},
+		"everything refused":  {http.StatusForbidden, http.StatusForbidden, maxUnreadInRow, true},
+		"everything notfound": {http.StatusNotFound, http.StatusNotFound, maxUnreadInRow, true},
+		"rate limit":          {http.StatusTooManyRequests, http.StatusOK, 1, true},
+	} {
+		probes := 0
+		c := itemServer(t, 0, func(w http.ResponseWriter, r *http.Request) bool {
+			if r.URL.Path == "/api/v2/libraries" {
+				probes++
+				w.WriteHeader(tc.other)
+				fmt.Fprint(w, `{"items":[]}`)
+				return true
+			}
+			w.WriteHeader(tc.item)
+			return true
+		})
+		c.http = http.DefaultClient // without the wait between requests
+		inv := newInventory(listedLibrary)
+		read := c.ReadListed(context.Background(), &inv)
+		reads := 0
+		var err error
+		for ; err == nil && reads < 2*maxBroken; reads++ {
+			err = read(Item{ID: fmt.Sprint("m", reads)})
+		}
+		if err == nil || reads != tc.reads || probes != tc.reads/maxUnreadInRow || errors.Is(err, ErrSiloDown) != tc.down {
+			t.Errorf("%s: %d reads, %d probes, %v", name, reads, probes, err)
+		}
 	}
 }
 

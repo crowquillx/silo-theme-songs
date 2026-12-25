@@ -49,6 +49,8 @@ type fakeSilo struct {
 	failed string
 	// failStatus is what failed paths answer instead of HTTP 500.
 	failStatus int
+	// broken holds the status that reads of single items answer.
+	broken map[string]int
 	// accountQuality is the playback quality limit of the key's account.
 	accountQuality string
 	// noListing withdraws the administrator catalog listing.
@@ -262,6 +264,8 @@ func (f *fakeSilo) serve(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Retry-After", "3600")
 		}
 		w.WriteHeader(cmp.Or(f.failStatus, http.StatusInternalServerError))
+	case f.broken[strings.TrimPrefix(path, "/catalog/items/")] != 0:
+		w.WriteHeader(f.broken[strings.TrimPrefix(path, "/catalog/items/")])
 	case f.gone(path):
 		http.NotFound(w, r)
 	case path == "/account/me":
