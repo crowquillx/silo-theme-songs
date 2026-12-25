@@ -7,7 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -380,6 +382,7 @@ func TestFolderChangedDuringDownloadIsReportedForNextSeason(t *testing.T) {
 func TestDeadLinkAfterFolderChange(t *testing.T) {
 	for _, confirms := range []bool{false, true} {
 		s, cfg, links, silo := deadLinkServer(t)
+		silo.noListing = true // or the second run notices before it scans
 		if err := s.Close(); err != nil {
 			t.Fatal(err)
 		}
@@ -416,6 +419,75 @@ func TestDeadLinkAfterFolderChange(t *testing.T) {
 		}
 		if row.Action != want || !strings.Contains(row.Reason, reason) || links.took() != "" || links.confirms != before+asked {
 			t.Fatalf("confirms %v: %d confirmed, %+v", confirms, links.confirms-before, row)
+		}
+	}
+}
+
+// With Silo's catalog listing a run first looks at the listed items without
+// changing anything. A folder that changes then is refused by the full read
+// that follows: nothing is downloaded into it or removed from it.
+func TestFolderChangedDuringListingPass(t *testing.T) {
+	for _, change := range []bool{false, true} {
+		for _, removes := range []bool{false, true} {
+			t.Run(fmt.Sprintf("change %v, removes %v", change, removes), func(t *testing.T) {
+				ctx := context.Background()
+				silo := newFakeSilo(t, "series")
+				show := silo.addSeries("series:1", "Show", "100")
+				both := []Candidate{{ID: "op1", Title: "OP1", Extension: "ogg"}, {ID: "ed1", Title: "ED1", Extension: "ogg"}}
+				// The second run has one theme more or one less to keep.
+				first, second := both[:1], both
+				if removes {
+					first, second = both, both[:1]
+				}
+				anime := &fakeProvider{claims: map[string]bool{"series:1": true}, candidates: first, staged: stagedAudio(t)}
+				s, cfg := newTestServer(t, silo, &fakeProvider{}, anime)
+				cfg.Redownload = ptr(true)
+				if err := s.ConfigureLocal(ctx, cfg); err != nil {
+					t.Fatal(err)
+				}
+				if r := s.Execute(ctx, "sync", nil); r.Downloaded != len(first) {
+					t.Fatalf("first run: %+v", r)
+				}
+				before := themeFiles(t, filepath.Join(show.dir, "Season 01"))
+
+				var read, listed atomic.Bool
+				silo.mu.Lock()
+				silo.served = func(path string) {
+					if strings.HasPrefix(path, "/admin/items/series:1/") {
+						read.Store(true)
+					}
+				}
+				silo.mu.Unlock()
+				anime.onSelect = func(Target) {
+					if read.Load() || listed.Swap(true) {
+						return
+					}
+					anime.candidates = second
+					if change {
+						if err := os.WriteFile(filepath.Join(show.dir, "new.mkv"), nil, 0644); err != nil {
+							t.Error(err)
+						}
+					}
+				}
+				fetched := anime.calls.Load()
+				r := s.Execute(ctx, "sync", nil)
+				if !listed.Load() || !read.Load() {
+					t.Fatalf("asked before the full read: %v, read in full: %v", listed.Load(), read.Load())
+				}
+				files := themeFiles(t, filepath.Join(show.dir, "Season 01"))
+				if !change {
+					if len(files) != len(second) || hasAction(r.Rows, "removed") != removes {
+						t.Fatalf("unchanged folder: %v %+v", files, r.Rows)
+					}
+					return
+				}
+				refused := slices.ContainsFunc(r.Rows, func(row Row) bool {
+					return row.Action == "refused" && row.Reason == "unknown video beneath media owner"
+				})
+				if !slices.Equal(files, before) || anime.calls.Load() != fetched || r.Downloaded != 0 || hasAction(r.Rows, "removed") || !refused {
+					t.Fatalf("changed folder: %v, %d fetched, %+v", files, anime.calls.Load()-fetched, r.Rows)
+				}
+			})
 		}
 	}
 }
