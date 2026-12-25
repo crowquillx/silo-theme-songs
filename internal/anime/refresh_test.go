@@ -347,3 +347,27 @@ func TestCopyChangedDuringCheckIsNotUsed(t *testing.T) {
 	}
 	answers(t, a, "200,100", "800", "700")
 }
+
+// A run cancelled during a check does not count as one: the next run of the
+// same process asks again, and the page shows no failure.
+func TestCancelledCheckIsRepeated(t *testing.T) {
+	h, dir := newMappingHost(t), t.TempDir()
+	refreshed(t, h, dir, "/animap.json 200, /anibridge.json 200, /lists.xml 200")
+	expire(t, dir)
+	a := h.start(t, dir)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := a.refresh(ctx); err != context.Canceled {
+		t.Fatalf("cancelled check: %v", err)
+	}
+	if status := strings.Join(a.Status(), " "); strings.Contains(status, "failed") || strings.Contains(status, "unavailable") {
+		t.Fatalf("status: %s", status)
+	}
+	h.requests()
+	if err := a.refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.requests(); got != "/animap.json 304, /anibridge.json 304, /lists.xml 304" {
+		t.Fatalf("next run asked: %s", got)
+	}
+}

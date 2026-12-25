@@ -241,6 +241,9 @@ func (a *Adapter) refresh(ctx context.Context) error {
 		if v.saveError != nil && (v.name != mapping.AnimapName || v.unsaved == nil) {
 			cacheFailures = append(cacheFailures, v.saveError)
 		}
+		if e := ctx.Err(); e != nil {
+			return e // the next run checks what is still due
+		}
 	}
 	if len(cacheFailures) > 0 {
 		return errors.Join(cacheFailures...)
@@ -273,6 +276,9 @@ func (a *Adapter) refreshSource(ctx context.Context, s *source, interval time.Du
 			// dropped, so this downloads it.
 			meta, data, e = s.update(ctx, s.url, s.meta)
 		}
+	}
+	if e != nil && ctx.Err() != nil {
+		return ctx.Err() // a cancelled run says nothing about the source
 	}
 	if e != nil {
 		s.install(a.stateDir, nil)

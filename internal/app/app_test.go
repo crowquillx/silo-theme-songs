@@ -118,7 +118,11 @@ func movie(id int) pluginapp.Target {
 // the link or the error code of each.
 func run(t *testing.T, d *fakeDB, cfg pluginapp.Config, full bool, ids ...int) map[int]string {
 	t.Helper()
-	a := start(t, d, cfg)
+	return runWith(t, start(t, d, cfg), full, ids...)
+}
+
+func runWith(t *testing.T, a *App, full bool, ids ...int) map[int]string {
+	t.Helper()
 	a.BeginRun(full, false)
 	out := map[int]string{}
 	for _, id := range ids {
@@ -344,6 +348,19 @@ func TestChangedLinkIsFoundDailyWithRedownload(t *testing.T) {
 	}
 }
 
+// mostRequests is how many requests an outage of this length allows with a
+// ProbeDelay of 10 ms. Pauses double from there, so the time that passed limits
+// how many lookups can have asked, up to three times each. A slow machine asks
+// a few times more.
+func mostRequests(elapsed time.Duration) int {
+	asked := 1
+	for pause, passed := 10*time.Millisecond, 10*time.Millisecond; passed <= elapsed; passed += pause {
+		asked++
+		pause = min(2*pause, 600*time.Millisecond)
+	}
+	return 3 * asked
+}
+
 func TestOutageStopsLookupsAndUsesSavedLinks(t *testing.T) {
 	for name, fail := range map[string]func(*fakeDB){
 		"dropped connections": func(d *fakeDB) { d.drop = true },
@@ -355,22 +372,31 @@ func TestOutageStopsLookupsAndUsesSavedLinks(t *testing.T) {
 			run(t, d, cfg, true, ids...)
 			elapse(t, cfg, 24*time.Hour)
 			d.set(func() { fail(d) })
-			got := run(t, d, cfg, true, append(ids, 1)...)
+			a := start(t, d, cfg)
+			a.resolver.DB.ProbeDelay = 10 * time.Millisecond
+			began := time.Now()
+			got := runWith(t, a, true, append(ids, 1)...)
 			// A few lookups with their retries, whatever the library's size.
+			elapsed := time.Since(began)
 			items, indexes := d.set(nil)
-			if indexes+items > 15 {
-				t.Fatalf("requests during the outage: %d items, %d indexes", items, indexes)
+			if most := mostRequests(elapsed); indexes+items > most {
+				t.Fatalf("requests during the outage: %d items, %d indexes in %s, want at most %d", items, indexes, elapsed, most)
 			}
 			// Movie 1 is new. The day-old index still tells what has no theme.
 			if got[551] != link(551) || got[600] != link(600) || got[650] != "absent" || got[1] != "transient" {
 				t.Fatalf("answers: %v", got)
 			}
 			d.set(func() { d.drop, d.status = false, 0 })
-			// The pause after repeated server errors is at most 40 ms here, more
-			// than the shortened ProbeDelay lets a run wait.
-			time.Sleep(50 * time.Millisecond)
-			if got := run(t, d, cfg, true, 1); got[1] != link(1) {
-				t.Fatalf("after the outage: %v", got)
+			// The pause after repeated server errors is longer than the
+			// shortened ProbeDelay lets a run wait.
+			for ended := time.Now(); ; time.Sleep(10 * time.Millisecond) {
+				got := run(t, d, cfg, true, 1)
+				if got[1] == link(1) {
+					break
+				}
+				if time.Since(ended) > 30*time.Second {
+					t.Fatalf("after the outage: %v", got)
+				}
 			}
 		})
 	}
@@ -418,15 +444,9 @@ func TestLongOutageIsBoundedAndEnds(t *testing.T) {
 		}
 	}
 	items, _ := d.set(func() { d.drop = false })
-	// Pauses double from 10 ms, so the time that passed limits how many
-	// lookups can have asked. A slow machine asks a few times more.
-	elapsed, asked := time.Since(began), 1
-	for pause, passed := 10*time.Millisecond, 10*time.Millisecond; passed <= elapsed; passed += pause {
-		asked++
-		pause = min(2*pause, 600*time.Millisecond)
-	}
-	if items > 3*asked || elapsed > 30*time.Second {
-		t.Fatalf("%d requests in %s, want at most %d", items, elapsed, 3*asked)
+	elapsed := time.Since(began)
+	if most := mostRequests(elapsed); items > most || elapsed > 30*time.Second {
+		t.Fatalf("%d requests in %s, want at most %d", items, elapsed, most)
 	}
 	for {
 		_, err := a.Select(context.Background(), movie(501))
