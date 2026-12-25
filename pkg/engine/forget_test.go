@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/crowquillx/silo-theme-songs/pkg/destinations"
 )
 
 // A title deleted with its folder and added again at the same path has
@@ -120,5 +122,70 @@ func TestForgetDeletedNeedsAMissingFolder(t *testing.T) {
 	defer e.Close()
 	if got := e.Records(); len(got) != 0 {
 		t.Fatalf("not saved: %+v", got)
+	}
+}
+
+// A run that stops while it saves a theme leaves a pending record. When the
+// title is then deleted and added again under another ID before the next run,
+// Recover finds the folder without the theme and marks that record failed. It
+// must not keep the folder from the new item.
+func TestFailedRecordOfDeletedItemDoesNotClaimItsFolder(t *testing.T) {
+	for name, change := range map[string]func(*destinations.Destination){
+		"another item":    func(d *destinations.Destination) { d.ItemID, d.OwnerID = "item-2", "item-2" },
+		"another library": func(d *destinations.Destination) { d.LibraryID = "lib-2" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			d, stage, stateDir := fixture(t)
+			e := openEngine(t, stateDir, "general")
+			publish(t, e, d, stage)
+			e.state.Records[0].Status = Pending
+			if err := os.RemoveAll(d.LocalPath); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(d.LocalPath, 0755); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.Recover(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if got := e.Records(); len(got) != 1 || got[0].Status != Failed {
+				t.Fatalf("records=%+v", got)
+			}
+			change(&d)
+			// Another theme, so its file name does not replace the old record.
+			r, err := e.Publish(context.Background(), d, "tmdb:123", "general-themerrdb-123-other.mp3", stage, func(context.Context) error { return nil })
+			if err != nil || r.Status != Published || r.OwnerID != d.OwnerID || r.LibraryID != d.LibraryID {
+				t.Fatalf("record=%+v err=%v", r, err)
+			}
+			if got, err := e.Check(context.Background(), d); err != nil || len(got) != 1 {
+				t.Fatalf("check=%+v err=%v", got, err)
+			}
+		})
+	}
+}
+
+// A theme or marker of the old item that is still there keeps its folder.
+func TestFailedRecordKeepsFolderWhileAnythingIsLeft(t *testing.T) {
+	for name, left := range map[string]string{
+		"theme":  filepath.Join("theme-music", "general-themerrdb-123-title.mp3"),
+		"marker": ownerMarker,
+	} {
+		t.Run(name, func(t *testing.T) {
+			d, stage, stateDir := fixture(t)
+			e := openEngine(t, stateDir, "general")
+			publish(t, e, d, stage)
+			e.state.Records[0].Status = Failed
+			for _, f := range []string{filepath.Join("theme-music", "general-themerrdb-123-title.mp3"), ownerMarker} {
+				if f != left {
+					if err := os.Remove(filepath.Join(d.LocalPath, f)); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			d.ItemID, d.OwnerID = "item-2", "item-2"
+			if _, err := e.Publish(context.Background(), d, "tmdb:123", "general-themerrdb-123-other.mp3", stage, func(context.Context) error { return nil }); err == nil {
+				t.Fatal("published into a folder that still has the old item's files")
+			}
+		})
 	}
 }
