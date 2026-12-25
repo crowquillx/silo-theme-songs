@@ -70,6 +70,9 @@ type Record struct {
 type state struct {
 	Version int      `json:"version"`
 	Records []Record `json:"records"`
+	// Forgotten is absent from states saved by earlier versions, which also
+	// ignore it.
+	Forgotten []forgotten `json:"forgotten,omitempty"`
 }
 
 type Engine struct {

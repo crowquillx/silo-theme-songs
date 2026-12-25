@@ -118,7 +118,8 @@ func (e *Engine) MarkStale(dest destinations.Destination) error {
 // Check verifies all managed files for an owner. Every run uses it, including
 // runs that download nothing, so it does not read a theme again while its
 // metadata is unchanged. Call SaveStamps after the last check, and
-// now and then before it.
+// now and then before it. It returns no records when the owner has none, or
+// when its folder was replaced and Check forgot them.
 func (e *Engine) Check(ctx context.Context, dest destinations.Destination) ([]Record, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -142,6 +143,9 @@ func (e *Engine) Check(ctx context.Context, dest destinations.Destination) ([]Re
 		return nil, err
 	}
 	defer unlock()
+	if forgotten, err := e.forgetReplaced(owner, dest); forgotten || err != nil {
+		return nil, err
+	}
 	if err := requireMarker(owner, e.provider, dest.OwnerID); err != nil {
 		return nil, err
 	}
@@ -163,6 +167,69 @@ func (e *Engine) Check(ctx context.Context, dest destinations.Destination) ([]Re
 		result = append(result, r)
 	}
 	return result, nil
+}
+
+// forgetReplaced drops an owner's records when its folder holds neither the
+// owner marker nor any of their files, and reports whether it did. That is
+// what a title deleted with its folder and added again leaves, so there is
+// nothing to protect. The caller holds e.mu and the owner lock.
+func (e *Engine) forgetReplaced(owner *os.Root, dest destinations.Destination) (bool, error) {
+	if _, err := owner.Lstat(ownerMarker); !errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	for _, i := range e.at(dest.LocalPath) {
+		r := e.state.Records[i]
+		if !ofOwner(r, dest) {
+			continue
+		}
+		if _, err := owner.Lstat(filepath.Join("theme-music", r.Filename)); !errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+	}
+	if err := e.forget(dest); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// ForgetDeleted drops the records of an owner whose folder was deleted. A
+// missing folder can also be on a disk that is not mounted, which the caller
+// must rule out first.
+func (e *Engine) ForgetDeleted(dest destinations.Destination) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if _, err := os.Lstat(dest.LocalPath); err == nil {
+		return errors.New("owner folder still exists")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return e.forget(dest)
+}
+
+func ofOwner(r Record, dest destinations.Destination) bool {
+	return r.LibraryID == dest.LibraryID && r.LocalPath == dest.LocalPath && r.OwnerID == dest.OwnerID
+}
+
+// forget drops an owner's records and notes what their files held. The caller holds e.mu.
+func (e *Engine) forget(dest destinations.Destination) error {
+	old, notes := e.state.Records, e.state.Forgotten
+	var gone, left []Record
+	for _, r := range old {
+		if ofOwner(r, dest) {
+			gone = append(gone, r)
+		} else {
+			left = append(left, r)
+		}
+	}
+	e.rememberForgotten(gone)
+	e.state.Records = left
+	e.reindex()
+	if err := e.save(); err != nil {
+		e.state.Records, e.state.Forgotten = old, notes
+		e.reindex()
+		return err
+	}
+	return nil
 }
 
 // Recover resolves pending intents. A pending file whose content matches

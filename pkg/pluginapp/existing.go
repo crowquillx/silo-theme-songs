@@ -50,9 +50,9 @@ func existingAudio(d destinations.Destination, records []engine.Record, readDir 
 }
 
 // userAudio returns why each folder keeps the audio it has, or nil unless
-// every folder holds audio and none holds a managed theme. A managed theme
+// every folder holds audio and none holds a theme of this source. Such a theme
 // still needs its source looked up, to report one that changed.
-func userAudio(store *engine.Engine, dests []destinations.Destination, readDir func(string) ([]os.DirEntry, error)) []string {
+func userAudio(src *source, dests []destinations.Destination, readDir func(string) ([]os.DirEntry, error)) []string {
 	var reasons []string
 	for _, d := range dests {
 		reason := existingAudio(d, nil, readDir)
@@ -62,7 +62,7 @@ func userAudio(store *engine.Engine, dests []destinations.Destination, readDir f
 		reasons = append(reasons, reason)
 	}
 	for _, d := range dests {
-		if slices.ContainsFunc(store.RecordsAt(d.LocalPath), func(r engine.Record) bool { return r.Status != engine.Failed }) {
+		if slices.ContainsFunc(src.engine.RecordsAt(d.LocalPath), func(r engine.Record) bool { return r.Status != engine.Failed }) || unrecorded(src, d, readDir) != nil {
 			return nil
 		}
 	}

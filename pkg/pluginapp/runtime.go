@@ -94,7 +94,7 @@ func actionPriority(action string) int {
 	switch action {
 	case "read_failed", "download_failed", "prerequisite_failed", "needs_review", "selection_changed", "operator_review", "stale", "protected", "destination_unconfirmed", "pending":
 		return 0
-	case "downloaded", "would_download", "deferred", "removed", "would_remove":
+	case "downloaded", "would_download", "deferred", "removed", "would_remove", "would_adopt":
 		return 1
 	case "refused":
 		return 2
@@ -636,6 +636,9 @@ type run struct {
 	animeTargets map[string][]Target
 	// dead holds the links whose video YouTube reported as gone.
 	dead *deadLinks
+	// returned holds, by folder, the records a run would make for themes
+	// that have none. Only previews use it.
+	returned map[string][]engine.Record
 }
 
 // extractionPaused explains a download skipped while the extractor circuit
@@ -836,7 +839,7 @@ func (s *Server) execute(ctx context.Context, mode string, only map[string][]str
 		read[lib.ID], reads[lib.ID] = ids, map[string]clean{}
 		if !r.preview && kept == nil {
 			for _, src := range sources {
-				s.maintain(r, src, lib.ID)
+				s.maintain(r, src, lib)
 			}
 		}
 		inv.Index()
@@ -1029,8 +1032,10 @@ func (s *Server) processItem(r *run, inv siloapi.Inventory, item siloapi.Item, g
 	if slices.Contains(r.cfg.ExcludeItems, item.ID) || managesItem(r.deferred, item.ID) {
 		return
 	}
-	if targets := r.animeTargets[item.ID]; len(targets) > 0 && !managesItem(general, item.ID) {
-		claimed := managesItem(anime, item.ID)
+	// The seasons share one read of the series folder.
+	scan := r.cfg.Policy.Scan(inv, item)
+	if targets := r.animeTargets[item.ID]; len(targets) > 0 && !managesItem(general, item.ID) && (managesItem(anime, item.ID) || !returned(general, scan, []Target{{Item: item}})) {
+		claimed := managesItem(anime, item.ID) || returned(anime, scan, targets)
 		if !claimed {
 			claimed = true
 			if c, ok := anime.provider.(Claimer); ok {
@@ -1042,8 +1047,6 @@ func (s *Server) processItem(r *run, inv siloapi.Inventory, item siloapi.Item, g
 			}
 		}
 		if claimed {
-			// The seasons share one read of the series folder.
-			scan := r.cfg.Policy.Scan(inv, item)
 			for _, target := range targets {
 				s.processTarget(r, anime, scan, inv, item, target)
 			}
@@ -1051,7 +1054,7 @@ func (s *Server) processItem(r *run, inv siloapi.Inventory, item siloapi.Item, g
 		}
 	}
 	if item.Type == "movie" || item.Type == "series" {
-		s.processTarget(r, general, r.cfg.Policy.Scan(inv, item), inv, item, Target{Item: item})
+		s.processTarget(r, general, scan, inv, item, Target{Item: item})
 	}
 }
 
@@ -1105,7 +1108,7 @@ func (s *Server) processTarget(r *run, src *source, scan *destinations.Scan, inv
 		}
 	}
 	if u, ok := src.provider.(LookupUser); ok && u.UsesLookup(target) {
-		if reasons := userAudio(store, dests, scan.ReadDir); reasons != nil {
+		if reasons := userAudio(src, dests, scan.ReadDir); reasons != nil {
 			// No answer could lead to a download, so do not ask.
 			for i, dest := range dests {
 				out := row
@@ -1139,11 +1142,16 @@ func (s *Server) processTarget(r *run, src *source, scan *destinations.Scan, inv
 			return
 		}
 	}
+	if len(candidates) > 0 {
+		if dests = s.adopt(r, src, row, dests, candidates, scan.ReadDir); len(dests) == 0 {
+			return
+		}
+	}
 	profile, redownload := r.cfg.audioProfile(), r.cfg.redownload()
 	if src.anime && !redownload {
 		var records []engine.Record
 		for _, d := range dests {
-			records = append(records, store.RecordsAt(d.LocalPath)...)
+			records = append(records, r.recordsAt(src, d.LocalPath, scan.ReadDir)...)
 		}
 		reportObsolete(report, records, dests, candidates)
 	}
@@ -1172,7 +1180,7 @@ func (s *Server) processTarget(r *run, src *source, scan *destinations.Scan, inv
 				continue
 			}
 			stableID := sourceID(candidate)
-			records := store.RecordsAt(dest.LocalPath)
+			records := r.recordsAt(src, dest.LocalPath, scan.ReadDir)
 			// replaces says why a download replaces a managed theme.
 			replaces := ""
 			if !src.anime && changedSelection(records, dest, stableID) {
@@ -1199,6 +1207,9 @@ func (s *Server) processTarget(r *run, src *source, scan *destinations.Scan, inv
 				}
 			}
 			if ok {
+				if len(r.returned[dest.LocalPath]) > 0 {
+					continue // listed as would_adopt
+				}
 				out.Action = string(old.Status)
 				if old.Status == engine.Published {
 					out.Action = "destination_unconfirmed"
@@ -1366,7 +1377,7 @@ func (s *Server) processTarget(r *run, src *source, scan *destinations.Scan, inv
 // one. Protected, stale and unconfirmed themes are left alone. prove reads the
 // folder afresh before the first removal, as scan can be out of date.
 func (s *Server) removeMismatched(r *run, src *source, scan *destinations.Scan, item siloapi.Item, season int, dest destinations.Destination, candidates []Candidate, profile string, prove func() error) {
-	records := src.engine.RecordsAt(dest.LocalPath)
+	records := r.recordsAt(src, dest.LocalPath, scan.ReadDir)
 	wanted := map[string]bool{}
 	for _, c := range candidates {
 		if c.ID == "" {
@@ -1449,7 +1460,7 @@ var stampSaveEvery = 5 * time.Minute
 
 // maintain rechecks a library's published themes: their files, their
 // destinations, and whether Silo lists them yet.
-func (s *Server) maintain(r *run, src *source, library string) {
+func (s *Server) maintain(r *run, src *source, lib siloapi.Library) {
 	store, report := src.engine, r.report
 	saveStamps := func() {
 		if e := store.SaveStamps(); e != nil {
@@ -1458,15 +1469,22 @@ func (s *Server) maintain(r *run, src *source, library string) {
 		}
 	}
 	saved := time.Now()
-	checked := map[string]bool{}
+	checked, forgotten := map[string]bool{}, map[string]bool{}
 	for _, rec := range store.Records() {
-		if rec.LibraryID != library || rec.Status == engine.Failed {
+		if rec.LibraryID != lib.ID || rec.Status == engine.Failed {
 			continue
 		}
 		if !checked[rec.LocalPath] {
 			checked[rec.LocalPath] = true
-			if _, e := store.Check(r.ctx, rec.Destination); e != nil {
+			left, e := store.Check(r.ctx, rec.Destination)
+			if e != nil && folderDeleted(lib.Paths, rec) {
+				left, e = nil, store.ForgetDeleted(rec.Destination)
+			}
+			if e != nil {
 				report.Errors = append(report.Errors, e.Error())
+			} else if len(left) == 0 {
+				forgotten[rec.LocalPath] = true
+				s.log.Info("theme folder was deleted; forgetting its themes", "destination", rec.ServerPath)
 			}
 			// Reading many themes in full can take hours, and the plugin may
 			// be stopped meanwhile.
@@ -1474,6 +1492,9 @@ func (s *Server) maintain(r *run, src *source, library string) {
 				saveStamps()
 				saved = time.Now()
 			}
+		}
+		if forgotten[rec.LocalPath] {
+			continue
 		}
 		switch {
 		case rec.Status == engine.Stale:
@@ -1490,7 +1511,39 @@ func (s *Server) maintain(r *run, src *source, library string) {
 		}
 	}
 	saveStamps()
-	s.checkDiscovery(r, src, library)
+	s.checkDiscovery(r, src, lib.ID)
+}
+
+// folderDeleted reports whether a record's folder was deleted rather than
+// being on a disk that is not mounted. The library folder must still exist,
+// and the nearest folder left above the deleted one must not be empty, as an
+// unused mount point is.
+func folderDeleted(roots []string, rec engine.Record) bool {
+	if _, err := os.Lstat(rec.LocalPath); !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	root := ""
+	for _, r := range roots {
+		if destinations.Within(r, rec.ServerPath) && len(r) > len(root) {
+			root = r
+		}
+	}
+	// Path mappings keep the folders below a library folder.
+	below, err := filepath.Rel(root, rec.ServerPath)
+	local, ok := strings.CutSuffix(rec.LocalPath, string(filepath.Separator)+below)
+	if root == "" || err != nil || below == "." || !ok {
+		return false
+	}
+	if _, err := os.Lstat(local); err != nil {
+		return false
+	}
+	for dir := filepath.Dir(rec.LocalPath); destinations.Within(local, dir); dir = filepath.Dir(dir) {
+		entries, err := os.ReadDir(dir)
+		if !errors.Is(err, os.ErrNotExist) {
+			return err == nil && len(entries) > 0
+		}
+	}
+	return false
 }
 
 func discoveryBackoff(attempts int) time.Duration {

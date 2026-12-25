@@ -53,7 +53,7 @@ func (s *Server) readLibrary(r *run, lib siloapi.Library, sources []*source, kno
 	} else {
 		if !r.preview {
 			for _, src := range sources {
-				s.maintain(r, src, lib.ID)
+				s.maintain(r, src, lib)
 			}
 		}
 		kept = s.unchanged(r, &inv, sources, known)
@@ -102,7 +102,7 @@ func (s *Server) unchanged(r *run, inv *siloapi.Inventory, sources []*source, kn
 			inv.Unmatched[item.ID] = append(inv.Unmatched[item.ID], siloapi.File{Path: path})
 		}
 		try := *r
-		try.preview, try.report = true, &Report{}
+		try.preview, try.report, try.returned = true, &Report{}, nil
 		s.processItem(&try, *inv, item, general, anime)
 		if !slices.ContainsFunc(try.report.Rows, needsRead) && len(try.report.Errors) == 0 {
 			kept[item.ID] = try.report.Rows
