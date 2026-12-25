@@ -379,12 +379,12 @@ func (s *Server) lookLocked(wait time.Duration) {
 }
 
 // lookRetryWaits are the waits, in scanDelays, before looks that no scan asked
-// for, after failed ones. They end within 30 minutes of the scan, since Silo
-// stops a plugin that is idle for that long.
-var lookRetryWaits = [...]time.Duration{5, 10, 10}
+// for, after failed ones. With a minute for each look, they end within 30
+// minutes of the scan, since Silo stops a plugin that is idle for that long.
+var lookRetryWaits = [...]time.Duration{5, 8, 8}
 
 // lookAgain keeps libraries that could not be listed for a later look: with
-// the one a newer scan already planned, or after 5 minutes, then 10 and 10.
+// the one a newer scan already planned, or after 5 minutes, then 8 and 8.
 // After that they wait for the next scan, or the daily full run.
 func (s *Server) lookAgain(ctx context.Context, libraries map[string]bool) {
 	s.mu.Lock()

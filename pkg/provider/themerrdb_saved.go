@@ -216,7 +216,8 @@ func (d *ThemerrDB) lookupSaved(ctx context.Context, kind Kind, tmdbID string, c
 			s.due = map[Kind]int{}
 		}
 		s.due[kind]++
-		if entry, ok := d.cached(kind, tmdbID); ok {
+		// Someone who just added a theme expects a fresh run to find it.
+		if entry, ok := d.cached(kind, tmdbID); ok && !(s.fresh && entry.code == Absent && time.Since(entry.asked) > freshAge) {
 			return entry.answer()
 		}
 		if d.readIndex(ctx, kind) && !s.index(kind).lists(id) {

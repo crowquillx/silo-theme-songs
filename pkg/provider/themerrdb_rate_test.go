@@ -69,3 +69,41 @@ func TestDefaultThemerrDBHost(t *testing.T) {
 		t.Fatalf("default ThemerrDB endpoint = %s", defaultDBURL)
 	}
 }
+
+// A small library's items are asked for one by one. "No theme" is remembered
+// for a while, but not for someone who has just added one.
+func TestFreshRunAsksAgainAboutMissingThemes(t *testing.T) {
+	var calls atomic.Int32
+	var added atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		if !added.Load() {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Write([]byte(`{"youtube_theme_url":"https://youtu.be/abcdefghijk"}`))
+	}))
+	defer srv.Close()
+	db := &ThemerrDB{BaseURL: srv.URL, StateDir: t.TempDir()}
+	lookup := func(fresh bool) error {
+		db.BeginRun(true, fresh)
+		_, err := db.Lookup(context.Background(), Movie, "1")
+		return err
+	}
+	if err := lookup(true); !IsCode(err, Absent) {
+		t.Fatal(err)
+	}
+	added.Store(true)
+	if err := lookup(true); !IsCode(err, Absent) || calls.Load() != 1 {
+		t.Fatalf("asked again at once: %v, %d requests", err, calls.Load())
+	}
+	entry := db.cache["movie/1"]
+	entry.asked = entry.asked.Add(-10 * time.Minute)
+	db.cache["movie/1"] = entry
+	if err := lookup(false); !IsCode(err, Absent) || calls.Load() != 1 {
+		t.Fatalf("a scheduled run asked again: %v, %d requests", err, calls.Load())
+	}
+	if err := lookup(true); err != nil || calls.Load() != 2 {
+		t.Fatalf("theme just added: %v, %d requests", err, calls.Load())
+	}
+}
