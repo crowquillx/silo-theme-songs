@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -439,18 +440,47 @@ func TestRemovalDuringReadStillCounts(t *testing.T) {
 	stale("listing")
 }
 
-// Silo stops a plugin after 30 idle minutes. A look at a Silo that hangs takes
-// about a minute.
-func TestListingRetriesFitBeforeSiloStopsThePlugin(t *testing.T) {
-	const look = time.Minute
-	s := New(nil, nil, nil)
-	total := s.scanDelay + look
+// Silo stops a plugin after 30 idle minutes. However long each look takes, the
+// host is called before every retry and while a look lasts.
+func TestListingRetriesKeepPluginAlive(t *testing.T) {
+	fresh := New(nil, nil, nil)
 	for _, wait := range lookRetryWaits {
-		total += wait*s.scanDelay + look
+		if idle := fresh.keepAliveEvery + wait*fresh.scanDelay; idle >= 28*time.Minute {
+			t.Fatalf("idle for %v before a retry", idle)
+		}
 	}
-	if total >= 28*time.Minute {
-		t.Fatalf("the last look ends %v after the scan", total)
-	}
+	silo := newFakeSilo(t, "movies")
+	silo.failed = "/catalog"
+	s, _ := newItemServer(t, silo, &fakeProvider{staged: stagedAudio(t)}, nil, listed{})
+	var calls atomic.Int32
+	s.mu.Lock()
+	s.scanDelay, s.keepAliveEvery = time.Millisecond, time.Hour
+	s.keepAlive = func(context.Context) error { calls.Add(1); return nil }
+	s.mu.Unlock()
+	scanEvent(s)
+	eventually(t, "the listing was not retried", func() bool {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		return s.lookRetries == len(lookRetryWaits) && !s.looking && int(calls.Load()) == len(lookRetryWaits)
+	})
+}
+
+func TestLongListingKeepsPluginAlive(t *testing.T) {
+	silo := newFakeSilo(t, "movies")
+	s, _ := newItemServer(t, silo, &fakeProvider{staged: stagedAudio(t)}, nil, listed{})
+	var calls atomic.Int32
+	s.mu.Lock()
+	s.scanned["lib"], s.keepAliveEvery = true, 5*time.Millisecond
+	s.keepAlive = func(context.Context) error { calls.Add(1); return nil }
+	s.mu.Unlock()
+	silo.mu.Lock() // the fake answers nothing until this is released
+	release := sync.OnceFunc(silo.mu.Unlock)
+	defer release()
+	done := make(chan struct{})
+	go func() { s.runNewItems(context.Background()); close(done) }()
+	eventually(t, "no keepalive while the listing lasts", func() bool { return calls.Load() >= 2 })
+	release()
+	<-done
 }
 
 // A listing that keeps failing is not repeated forever. The next scan still

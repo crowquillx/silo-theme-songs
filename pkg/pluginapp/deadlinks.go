@@ -55,9 +55,11 @@ func (l deadLink) waiting(now time.Time) bool {
 	return !now.Before(time.Unix(l.Tried, 0)) && now.Before(l.next())
 }
 
-func (l deadLink) reason() string {
-	return "YouTube says this video was removed or is private; scheduled runs try it again from " + l.next().UTC().Format("2006-01-02") + " (UTC), Download now at once"
-}
+// date is the day of the next try. Rows hold it apart from the reason, so the
+// report's summary counts all these videos together.
+func (l deadLink) date() string { return l.next().UTC().Format(time.DateOnly) }
+
+const goneReason = "YouTube says this video was removed or is private; scheduled runs try it again later, Download now at once"
 
 // deadLinks is what one run knows about links whose video is gone.
 type deadLinks struct {
@@ -108,23 +110,25 @@ func readDeadLinks(stateDir string) map[string]deadLink {
 	return saved.Links
 }
 
-// skip returns why a link is not tried in this run, or "" when it is.
+// skip returns when a link that this run does not try is next tried, or "" when
+// this run tries it.
 func (d *deadLinks) skip(c Candidate) string {
 	key := deadLinkKey(c)
 	l, ok := d.links[key]
 	if !ok || !d.tried[key] && (d.fresh || !l.waiting(d.now())) {
 		return ""
 	}
-	return l.reason()
+	return l.date()
 }
 
-// note is what a preview says about a link, or "".
-func (d *deadLinks) note(c Candidate) string {
+// planned returns when scheduled runs next try a link whose video is gone, or
+// "" when they do not wait.
+func (d *deadLinks) planned(c Candidate) string {
 	if d == nil {
 		return ""
 	}
 	if l, ok := d.links[deadLinkKey(c)]; ok && l.waiting(d.now()) {
-		return l.reason()
+		return l.date()
 	}
 	return ""
 }
@@ -159,7 +163,7 @@ func (d *deadLinks) learn(c Candidate, err error) error {
 		// a failure.
 		_ = d.save()
 	}
-	return errors.New(l.reason())
+	return errors.New(goneReason)
 }
 
 // save writes the links if they changed, without those nothing asks for.

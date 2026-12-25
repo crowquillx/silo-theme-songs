@@ -30,15 +30,17 @@ import (
 )
 
 type Row struct {
-	Item        string                     `json:"item"`
-	ItemID      string                     `json:"item_id"`
-	Season      int                        `json:"season"`
-	Destination string                     `json:"destination,omitempty"`
-	Source      string                     `json:"source,omitempty"`
-	Theme       string                     `json:"theme,omitempty"`
-	Action      string                     `json:"action"`
-	Reason      string                     `json:"reason,omitempty"`
-	Candidates  []provider.ReviewCandidate `json:"candidates,omitempty"`
+	Item        string `json:"item"`
+	ItemID      string `json:"item_id"`
+	Season      int    `json:"season"`
+	Destination string `json:"destination,omitempty"`
+	Source      string `json:"source,omitempty"`
+	Theme       string `json:"theme,omitempty"`
+	Action      string `json:"action"`
+	Reason      string `json:"reason,omitempty"`
+	// NextTry is the day, in UTC, from which scheduled runs try again.
+	NextTry    string                     `json:"next_try,omitempty"`
+	Candidates []provider.ReviewCandidate `json:"candidates,omitempty"`
 }
 type Report struct {
 	State string    `json:"state"`
@@ -1197,8 +1199,8 @@ func (s *Server) processTarget(r *run, src *source, scan *destinations.Scan, inv
 				out.Reason = "replaces the current theme: " + replaces
 			}
 			if r.preview {
-				if note := r.dead.note(candidate); note != "" {
-					out.Reason = note
+				if date := r.dead.planned(candidate); date != "" {
+					out.Reason, out.NextTry = goneReason, date
 				}
 				out.Action = "would_download"
 				report.add(out)
@@ -1243,9 +1245,9 @@ func (s *Server) processTarget(r *run, src *source, scan *destinations.Scan, inv
 				}
 			}
 			// After Confirm, so that a replaced link is noticed at once.
-			if reason := r.dead.skip(candidate); reason != "" {
+			if date := r.dead.skip(candidate); date != "" {
 				out.Action = "download_failed"
-				out.Reason = reason
+				out.Reason, out.NextTry = goneReason, date
 				report.add(out)
 				continue
 			}
@@ -1266,7 +1268,7 @@ func (s *Server) processTarget(r *run, src *source, scan *destinations.Scan, inv
 			if err != nil {
 				s.log.Warn("download failed", "item", item.Title, "season", sn, "error", err)
 				out.Action = "download_failed"
-				out.Reason = err.Error()
+				out.Reason, out.NextTry = err.Error(), r.dead.skip(candidate)
 				report.add(out)
 				continue
 			}

@@ -384,8 +384,9 @@ func (s *Server) lookLocked(wait time.Duration) {
 }
 
 // lookRetryWaits are the waits, in scanDelays, before looks that no scan asked
-// for, after failed ones. With a minute for each look, they end within 30
-// minutes of the scan, since Silo stops a plugin that is idle for that long.
+// for, after failed ones. Each is well below the 30 minutes after which Silo
+// stops an idle plugin, and runNewItems calls the host before and during a
+// look, so a slow Silo does not end them early.
 var lookRetryWaits = [...]time.Duration{5, 8, 8}
 
 // lookAgain keeps libraries that could not be listed for a later look: with
@@ -431,14 +432,23 @@ func (s *Server) runNewItems(ctx context.Context) {
 	scanned := s.scanned
 	s.scanned = map[string]bool{}
 	cfg, api := s.cfg, s.client
+	retry := s.lookRetries > 0
 	s.mu.Unlock()
+	looked := make(chan struct{})
+	go s.keepRunning(looked)
 	defer func() {
+		close(looked)
 		s.mu.Lock()
 		s.looking = false
 		s.mu.Unlock()
 	}()
 	if api == nil {
 		return
+	}
+	if retry && s.keepAlive != nil {
+		if err := s.keepAlive(ctx); err != nil {
+			s.log.Debug("keepalive failed", "error", err)
+		}
 	}
 	saved, err := readSchedule(cfg.StateDir)
 	if err != nil || saved.LastFullRun.IsZero() || saved.Settings != cfg.fingerprint() {

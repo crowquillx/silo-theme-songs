@@ -121,13 +121,13 @@ func savedDays(cfg Config) []int {
 func TestGoneVideoWaitsForItsNextTry(t *testing.T) {
 	s, cfg, p, silo := deadLinkServer(t)
 	first := syncOnce(s)
-	if got := p.took(); got != "gone good" || first.Downloaded != 1 {
+	if got := p.took(); got != "gone good" || first.Downloaded != 1 || rowOf(t, first, "m1").NextTry == "" || rowOf(t, first, "m1").Reason != goneReason {
 		t.Fatalf("first run fetched %q: %+v", got, first.Rows)
 	}
 	if info, err := os.Stat(filepath.Join(cfg.StateDir, deadLinksFile)); err != nil || info.Mode().Perm() != 0600 {
 		t.Fatalf("saved links: %v %v", info, err)
 	}
-	next := readDeadLinks(cfg.StateDir)[deadLinkKey(linkCandidate("gone"))].next().UTC().Format("2006-01-02")
+	next := readDeadLinks(cfg.StateDir)[deadLinkKey(linkCandidate("gone"))].date()
 	for i := 0; i < 2; i++ {
 		if err := s.Close(); err != nil {
 			t.Fatal(err)
@@ -141,7 +141,7 @@ func TestGoneVideoWaitsForItsNextTry(t *testing.T) {
 		if got := p.took(); got != "" || p.confirms != confirms+1 {
 			t.Fatalf("fetched %q with %d confirmations", got, p.confirms-confirms)
 		}
-		if r.State != "needs_attention" || r.Downloaded != 0 || row.Action != "download_failed" || !strings.Contains(row.Reason, "removed or is private") || !strings.Contains(row.Reason, next) {
+		if r.State != "needs_attention" || r.Downloaded != 0 || row.Action != "download_failed" || row.Reason != goneReason || row.NextTry != next {
 			t.Fatalf("state %s, row %+v", r.State, row)
 		}
 	}
@@ -294,7 +294,7 @@ func TestPreviewOfGoneVideoSavesNothing(t *testing.T) {
 	if err != nil || !os.SameFile(before, after) || !before.ModTime().Equal(after.ModTime()) || p.took() != "" {
 		t.Fatalf("preview changed the links: %v", err)
 	}
-	if row := rowOf(t, r, "m1"); row.Action != "would_download" || !strings.Contains(row.Reason, "removed or is private") {
+	if row := rowOf(t, r, "m1"); row.Action != "would_download" || !strings.Contains(row.Reason, "removed or is private") || row.NextTry == "" {
 		t.Fatalf("row %+v", row)
 	}
 }
@@ -423,5 +423,30 @@ func TestDamagedDeadLinksAreReplaced(t *testing.T) {
 	}
 	if links := readDeadLinks(dir); len(links) != 0 {
 		t.Fatalf("followed a symlink: %v", links)
+	}
+}
+
+// Videos found gone on different days are one line of the summary, and the page
+// still shows each date.
+func TestGoneVideosShareASummaryLine(t *testing.T) {
+	r := Report{At: time.Now()}
+	for _, date := range []string{"2026-12-25", "2027-01-08"} {
+		r.add(Row{Item: date, Season: -1, Action: "download_failed", Reason: goneReason, NextTry: date})
+	}
+	r.finish()
+	if len(r.Summary) != 1 || r.Summary[0].Count != 2 {
+		t.Fatalf("summary: %+v", r.Summary)
+	}
+	s := New(nil, nil, nil)
+	s.report, s.newReport = r, r
+	s.newReport.At = r.At.Add(time.Minute) // or the page leaves it out
+	page, err := s.Handle(context.Background(), &pluginv1.HandleHTTPRequest{Method: "GET", Path: "/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range r.Rows {
+		if n := strings.Count(string(page.GetBody()), "Next try: "+row.NextTry+" (UTC)"); n != 2 {
+			t.Fatalf("%s is shown %d times, want once per table", row.NextTry, n)
+		}
 	}
 }
