@@ -510,16 +510,23 @@ func (a *Adapter) resolve(t pluginapp.Target) (mapping.Result, error) {
 func rank(r mapping.Result) int {
 	return slices.Index([]string{mapping.AnimapName, "anibridge", "anime-lists"}, r.Provenance.Name)
 }
+
+// sameIDs reports whether two answers name the same anime, each with regular or
+// special episodes in both. One answer may know both kinds and the other one.
 func sameIDs(a, b []mapping.Match) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i].AniDBID != b[i].AniDBID || a[i].Scope != b[i].Scope {
-			return false
+	within := func(a, b []mapping.Match) bool {
+		for _, x := range a {
+			if !slices.ContainsFunc(b, func(y mapping.Match) bool {
+				return x.AniDBID == y.AniDBID && slices.ContainsFunc(a, func(z mapping.Match) bool {
+					return z.AniDBID == y.AniDBID && z.Scope == y.Scope
+				})
+			}) {
+				return false
+			}
 		}
+		return true
 	}
-	return true
+	return within(a, b) && within(b, a)
 }
 
 // Claims reports whether AnimeThemes handles a series: whether it has a

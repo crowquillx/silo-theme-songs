@@ -217,3 +217,24 @@ func TestInvalidManualMappingIsReported(t *testing.T) {
 		t.Fatalf("season turned off: %+v, %v", got, e)
 	}
 }
+
+func TestTVDBAndTMDBAgreeOnOneAnimeWithSpecials(t *testing.T) {
+	dir := t.TempDir()
+	writeState(t, dir, map[string]string{"anime-lists.xml": `<anime-list>
+ <anime anidbid="1" tvdbid="10" defaulttvdbseason="1" tmdbtv="20" tmdbseason="1"><mapping-list><mapping anidbseason="1" tvdbseason="1" start="1" end="12"/><mapping anidbseason="0" tvdbseason="1">;1-13;</mapping></mapping-list></anime>
+ <anime anidbid="2" tvdbid="11" defaulttvdbseason="1"/>
+ <anime anidbid="3" tmdbtv="21" tmdbseason="1"/>
+ </anime-list>`})
+	p, e := New(pluginapp.Config{StateDir: dir, FFprobe: "ffprobe"})
+	if e != nil {
+		t.Fatal(e)
+	}
+	a := p.(*Adapter)
+	useSaved(a)
+	if got, e := a.resolve(season("10", "20", 1)); e != nil || got.Status != mapping.Resolved {
+		t.Fatalf("one anime: %+v, %v", got, e)
+	}
+	if got, e := a.resolve(season("11", "21", 1)); e != nil || got.Status != mapping.Ambiguous {
+		t.Fatalf("two anime: %+v, %v", got, e)
+	}
+}
