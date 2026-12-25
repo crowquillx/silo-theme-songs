@@ -25,6 +25,7 @@ import (
 const protocol = 1
 const maxAudioBytes int64 = 512 << 20
 const maxRecords = 10000
+const maxStateBytes = 16 << 20
 
 type Status string
 
@@ -78,6 +79,17 @@ type Engine struct {
 	provider string
 	state    state
 	closed   bool
+	// byPath and byItem hold the positions in state.Records of the records
+	// for a local path and for an item, in order. They are nil until needed.
+	// Whatever adds, drops or replaces a record calls reindex. A change of
+	// status does not need it.
+	byPath, byItem map[string][]int
+
+	// stamps are keyed by stampKey; stampsChanged marks unsaved ones.
+	stamps        map[string]stamp
+	stampsChanged bool
+	// now is replaced in tests.
+	now func() time.Time
 }
 
 var namePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,159}\.(mp3|m4a|m4b|flac|ogg|opus|wav|aac)$`)
@@ -113,7 +125,7 @@ func Open(stateDir, provider string) (*Engine, error) {
 		root.Close()
 		return nil, errors.New("state already open by another process")
 	}
-	e := &Engine{root: root, lock: lock, provider: provider}
+	e := &Engine{root: root, lock: lock, provider: provider, stamps: loadStamps(root), now: time.Now}
 	f, err := root.OpenFile("state.json", os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if errors.Is(err, os.ErrNotExist) {
 		e.state = state{Version: protocol}
@@ -124,12 +136,12 @@ func Open(stateDir, provider string) (*Engine, error) {
 		return nil, err
 	}
 	info, err = f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 16<<20 {
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxStateBytes {
 		f.Close()
 		e.Close()
 		return nil, errors.New("invalid engine state")
 	}
-	data, err := io.ReadAll(io.LimitReader(f, (16<<20)+1))
+	data, err := io.ReadAll(io.LimitReader(f, maxStateBytes+1))
 	closeErr := f.Close()
 	if err == nil {
 		err = closeErr
@@ -138,7 +150,7 @@ func Open(stateDir, provider string) (*Engine, error) {
 		e.Close()
 		return nil, err
 	}
-	if len(data) > 16<<20 || json.Unmarshal(data, &e.state) != nil || e.state.Version != protocol || len(e.state.Records) > maxRecords {
+	if len(data) > maxStateBytes || json.Unmarshal(data, &e.state) != nil || e.state.Version != protocol || len(e.state.Records) > maxRecords {
 		e.Close()
 		return nil, errors.New("invalid engine state")
 	}
@@ -169,9 +181,14 @@ func (e *Engine) save() error {
 	if err != nil {
 		return err
 	}
-	if len(data) > 16<<20 {
+	if len(data) > maxStateBytes {
 		return errors.New("engine state full")
 	}
+	return e.write("state.json", data)
+}
+
+// write replaces a file in the state directory.
+func (e *Engine) write(file string, data []byte) error {
 	name := fmt.Sprintf(".state-%d.tmp", time.Now().UnixNano())
 	f, err := e.root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
@@ -188,7 +205,7 @@ func (e *Engine) save() error {
 	if closeErr != nil {
 		return closeErr
 	}
-	if err := e.root.Rename(name, "state.json"); err != nil {
+	if err := e.root.Rename(name, file); err != nil {
 		return err
 	}
 	return syncDir(e.root)
@@ -211,13 +228,62 @@ func (e *Engine) Records() []Record {
 
 func recordKey(r Record) string { return r.LibraryID + "\x00" + r.LocalPath + "\x00" + r.Filename }
 
-func (e *Engine) find(key string) int {
-	for i := range e.state.Records {
+// find returns the position of the record for the same file as r, or -1.
+func (e *Engine) find(r Record) int {
+	key := recordKey(r)
+	for _, i := range e.at(r.LocalPath) {
 		if recordKey(e.state.Records[i]) == key {
 			return i
 		}
 	}
 	return -1
+}
+
+// at returns the positions of a local path's records, in order. The caller
+// holds e.mu.
+func (e *Engine) at(path string) []int {
+	e.index()
+	return e.byPath[path]
+}
+
+func (e *Engine) index() {
+	if e.byPath != nil {
+		return
+	}
+	n := len(e.state.Records)
+	e.byPath, e.byItem = make(map[string][]int, n), make(map[string][]int, n)
+	for i := range e.state.Records {
+		r := &e.state.Records[i]
+		e.byPath[r.LocalPath] = append(e.byPath[r.LocalPath], i)
+		e.byItem[r.Destination.ItemID] = append(e.byItem[r.Destination.ItemID], i)
+	}
+}
+
+// reindex makes the next lookup index the records again.
+func (e *Engine) reindex() { e.byPath, e.byItem = nil, nil }
+
+// RecordsAt returns the records Records would, for one local path only.
+func (e *Engine) RecordsAt(path string) []Record {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var out []Record
+	for _, i := range e.at(path) {
+		out = append(out, e.state.Records[i])
+	}
+	return out
+}
+
+// Manages reports whether an item has a record that did not fail.
+func (e *Engine) Manages(itemID string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.index()
+	for _, i := range e.byItem[itemID] {
+		if e.state.Records[i].Status != Failed {
+			return true
+		}
+	}
+	return false
 }
 
 func checksumFile(path string) (string, int64, error) {
@@ -300,9 +366,8 @@ func (e *Engine) PublishAudio(ctx context.Context, dest destinations.Destination
 	if err := ctx.Err(); err != nil {
 		return Record{}, err
 	}
-	key := recordKey(Record{LibraryID: dest.LibraryID, LocalPath: dest.LocalPath, Filename: filename})
 	replaceIndex := -1
-	if i := e.find(key); i >= 0 {
+	if i := e.find(Record{LibraryID: dest.LibraryID, LocalPath: dest.LocalPath, Filename: filename}); i >= 0 {
 		r := e.state.Records[i]
 		if r.Status == Failed {
 			replaceIndex = i
@@ -374,12 +439,14 @@ func (e *Engine) PublishAudio(ctx context.Context, dest destinations.Destination
 	} else {
 		e.state.Records = append(e.state.Records, r)
 	}
+	e.reindex()
 	if err := e.save(); err != nil {
 		if replaceIndex >= 0 {
 			e.state.Records[replaceIndex] = old
 		} else {
 			e.state.Records = e.state.Records[:len(e.state.Records)-1]
 		}
+		e.reindex()
 		return Record{}, err
 	}
 	if err := writeMarker(owner, e.provider, dest.OwnerID); err != nil {
@@ -391,7 +458,7 @@ func (e *Engine) PublishAudio(ctx context.Context, dest destinations.Destination
 	if err := syncDir(theme); err != nil {
 		return Record{}, err
 	}
-	i := e.find(key)
+	i := e.find(r)
 	r.Status = Published
 	r.Updated = time.Now().UTC()
 	e.state.Records[i] = r

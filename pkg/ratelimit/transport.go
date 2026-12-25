@@ -211,9 +211,13 @@ func Waiting(ctx context.Context, u *url.URL) bool {
 	if !ok {
 		return false
 	}
+	return !Next(u).Before(deadline)
+}
+
+// Next returns when the origin's interval and cooldown allow another request.
+func Next(u *url.URL) time.Time {
 	s := state(u)
 	s.mu.Lock()
-	next := s.next
-	s.mu.Unlock()
-	return !next.Before(deadline)
+	defer s.mu.Unlock()
+	return s.next
 }

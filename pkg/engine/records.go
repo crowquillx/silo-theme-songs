@@ -21,7 +21,7 @@ const maxAttempts = 1000
 func (e *Engine) MarkAttempt(dest destinations.Destination, filename string, scanRequested bool) (Record, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	i := e.find(recordKey(Record{LibraryID: dest.LibraryID, LocalPath: dest.LocalPath, Filename: filename}))
+	i := e.find(Record{LibraryID: dest.LibraryID, LocalPath: dest.LocalPath, Filename: filename})
 	if i < 0 {
 		return Record{}, errors.New("unknown theme")
 	}
@@ -49,7 +49,7 @@ func (e *Engine) MarkDiscovered(dest destinations.Destination, filename, observe
 	if e.closed {
 		return Record{}, errors.New("engine closed")
 	}
-	i := e.find(recordKey(Record{LibraryID: dest.LibraryID, LocalPath: dest.LocalPath, Filename: filename}))
+	i := e.find(Record{LibraryID: dest.LibraryID, LocalPath: dest.LocalPath, Filename: filename})
 	if i < 0 {
 		return Record{}, errors.New("unknown theme")
 	}
@@ -113,7 +113,9 @@ func (e *Engine) MarkStale(dest destinations.Destination) error {
 }
 
 // Check verifies all managed files for an owner. Every run uses it, including
-// runs that download nothing.
+// runs that download nothing, so it does not read a theme again while its
+// metadata is unchanged. Call SaveStamps after the last check, and
+// now and then before it.
 func (e *Engine) Check(ctx context.Context, dest destinations.Destination) ([]Record, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -121,8 +123,10 @@ func (e *Engine) Check(ctx context.Context, dest destinations.Destination) ([]Re
 		return nil, errors.New("engine closed")
 	}
 	hasRecords := false
-	for _, r := range e.state.Records {
-		if r.LibraryID == dest.LibraryID && r.LocalPath == dest.LocalPath && r.OwnerID == dest.OwnerID && r.Status != Failed {
+	at := e.at(dest.LocalPath)
+	for _, i := range at {
+		r := &e.state.Records[i]
+		if r.LibraryID == dest.LibraryID && r.OwnerID == dest.OwnerID && r.Status != Failed {
 			hasRecords = true
 			break
 		}
@@ -139,12 +143,17 @@ func (e *Engine) Check(ctx context.Context, dest destinations.Destination) ([]Re
 		return nil, err
 	}
 	var result []Record
-	for i, r := range e.state.Records {
-		if r.LibraryID != dest.LibraryID || r.LocalPath != dest.LocalPath || r.OwnerID != dest.OwnerID {
+	for _, i := range at {
+		r := e.state.Records[i]
+		if r.LibraryID != dest.LibraryID || r.OwnerID != dest.OwnerID {
 			continue
 		}
 		if r.Status != Failed && r.Status != Pending && r.Status != Removing {
-			if err := verifyRecord(owner, r); err != nil {
+			verify := e.verifyStamped
+			if r.Status == Protected {
+				verify = verifyRecord
+			}
+			if err := verify(owner, r); err != nil {
 				r.Status = Protected
 				r.Updated = time.Now().UTC()
 				e.state.Records[i] = r
@@ -265,24 +274,34 @@ func (e *Engine) Restore(ctx context.Context, owner destinations.Destination) (i
 	return count, nil
 }
 
+// verifyRecord reads a theme in full and compares it with its record.
 func verifyRecord(owner *os.Root, r Record) error {
-	theme, err := owner.OpenRoot("theme-music")
-	if err != nil {
-		return err
-	}
-	defer theme.Close()
-	info, err := theme.Lstat(r.Filename)
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() || info.Size() != r.Size {
-		return fmt.Errorf("managed theme changed: %s", r.Filename)
-	}
-	f, err := theme.Open(r.Filename)
+	f, err := openTheme(owner, r)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
+	return verifyContent(f, r)
+}
+
+// openTheme opens a record's file if it still is a regular file of that size.
+func openTheme(owner *os.Root, r Record) (*os.File, error) {
+	theme, err := owner.OpenRoot("theme-music")
+	if err != nil {
+		return nil, err
+	}
+	defer theme.Close()
+	info, err := theme.Lstat(r.Filename)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() != r.Size {
+		return nil, fmt.Errorf("managed theme changed: %s", r.Filename)
+	}
+	return theme.Open(r.Filename)
+}
+
+func verifyContent(f *os.File, r Record) error {
 	hash, n, err := checksumReader(f)
 	if err != nil || n != r.Size || hash != r.Checksum {
 		return errors.New("managed theme checksum changed")
@@ -299,7 +318,7 @@ func (e *Engine) Remove(ctx context.Context, rec Record) error {
 	if e.closed {
 		return errors.New("engine closed")
 	}
-	i := e.find(recordKey(rec))
+	i := e.find(rec)
 	if i < 0 {
 		return errors.New("unknown theme")
 	}
@@ -376,8 +395,10 @@ func (e *Engine) finishRemoval(ctx context.Context, i int) error {
 func (e *Engine) drop(i int) error {
 	old := slices.Clone(e.state.Records)
 	e.state.Records = slices.Delete(e.state.Records, i, i+1)
+	e.reindex()
 	if err := e.save(); err != nil {
 		e.state.Records = old
+		e.reindex()
 		return err
 	}
 	return nil

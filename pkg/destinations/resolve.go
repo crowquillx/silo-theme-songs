@@ -268,10 +268,7 @@ func (p Policy) Resolve(inv siloapi.Inventory, item siloapi.Item, season *siloap
 	}
 	groups := map[string][]siloapi.Membership{}
 	seriesSeasons := map[int]bool{}
-	for _, f := range inv.Files {
-		if f.ItemID != item.ID {
-			continue
-		}
+	for _, f := range inv.ItemFiles(item.ID) {
 		if item.Type == "series" {
 			seriesSeasons[f.Season] = true
 		}
@@ -317,17 +314,15 @@ func (p Policy) Resolve(inv siloapi.Inventory, item siloapi.Item, season *siloap
 			return nil, e
 		}
 		known := map[string]siloapi.Membership{}
-		for _, f := range inv.Files {
-			if Within(root, f.Path) {
-				if f.ItemID != item.ID {
-					return nil, errors.New("owner directory contains another catalog item")
-				}
-				l, e := p.Local(f.Path)
-				if e != nil {
-					return nil, e
-				}
-				known[l] = f
+		for _, f := range inv.FilesWithin(root) {
+			if f.ItemID != item.ID {
+				return nil, errors.New("owner directory contains another catalog item")
 			}
+			l, e := p.Local(f.Path)
+			if e != nil {
+				return nil, e
+			}
+			known[l] = f
 		}
 		seasons := map[int]bool{}
 		episodeDirs := map[string]int{}

@@ -623,7 +623,7 @@ func TestRunKeepsPluginAlive(t *testing.T) {
 	}
 	// Hold the run until the host has been called a few times.
 	s.work.Lock()
-	j := s.start("sync", nil)
+	j := s.start("sync", nil, false)
 	select {
 	case <-release:
 	case <-time.After(5 * time.Second):

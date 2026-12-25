@@ -62,6 +62,8 @@ type Request struct {
 	IDs         IDs
 	OverrideURL string
 	Template    string
+	// Confirm asks for a ThemerrDB link that is current enough to download.
+	Confirm bool
 }
 
 type Source struct {
@@ -104,7 +106,11 @@ func (r *Resolver) Resolve(ctx context.Context, req Request) (Source, error) {
 	if r.DB == nil {
 		return Source{}, &Error{Malformed, "themerrdb configuration"}
 	}
-	value, err := r.DB.Lookup(ctx, req.Kind, req.IDs.TMDB)
+	lookup := r.DB.Lookup
+	if req.Confirm {
+		lookup = r.DB.Confirm
+	}
+	value, err := lookup(ctx, req.Kind, req.IDs.TMDB)
 	if err != nil {
 		return Source{}, err
 	}
