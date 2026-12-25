@@ -1,0 +1,30 @@
+name: Install FFmpeg
+description: >-
+  Installs Ubuntu's ffmpeg package. The packages are kept in the Actions cache,
+  because Ubuntu's mirror sometimes takes 5 to 15 minutes to send them.
+runs:
+  using: composite
+  steps:
+    # The packages that are missing depend on the runner image, so its version
+    # is part of the key.
+    - id: image
+      shell: bash
+      run: echo "key=ffmpeg-debs-$ImageOS-$ImageVersion-$(dpkg --print-architecture)" >> "$GITHUB_OUTPUT"
+    - id: debs
+      uses: actions/cache@v5
+      with:
+        path: ~/ffmpeg-debs
+        key: ${{ steps.image.outputs.key }}
+    - if: steps.debs.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        mkdir -p ~/ffmpeg-debs/partial
+        sudo apt-get update
+        sudo apt-get install -y --download-only -o Dir::Cache::archives="$HOME/ffmpeg-debs" ffmpeg
+        sudo rm -rf ~/ffmpeg-debs/partial ~/ffmpeg-debs/lock
+        sudo chown -R "$USER" ~/ffmpeg-debs
+    - shell: bash
+      run: |
+        sudo dpkg --install ~/ffmpeg-debs/*.deb > /dev/null
+        ffmpeg -version | head -1
+        ffprobe -version | head -1
