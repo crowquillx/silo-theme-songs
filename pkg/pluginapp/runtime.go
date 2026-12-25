@@ -627,6 +627,10 @@ type run struct {
 	misses int
 	// scanUnavailable stops scan requests to a Silo without the API.
 	scanUnavailable bool
+	// limited marks a profile that may not play every file, or whose limits
+	// are unknown; listing is canList's answer.
+	limited bool
+	listing *bool
 	// deferred holds AnimeThemes' state while the separate AnimeThemes
 	// plugin runs, so the series it already manages are left alone.
 	deferred *source
@@ -676,7 +680,7 @@ func (s *Server) execute(ctx context.Context, mode string, only map[string][]str
 		report.Errors = []string{configErr.Error()}
 		return
 	}
-	r := &run{ctx: ctx, mode: mode, preview: mode == "preview" || cfg.dryRun(), api: api, report: &report}
+	r := &run{ctx: ctx, mode: mode, preview: mode == "preview" || cfg.dryRun(), api: api, report: &report, limited: true}
 	if e := api.ThemeCapability(ctx); e != nil {
 		report.State = "prerequisite_failed"
 		report.Errors = append(report.Errors, e.Error())
@@ -695,8 +699,11 @@ func (s *Server) execute(ctx context.Context, mode string, only map[string][]str
 	s.mu.Unlock()
 	if limits, ok, e := api.ProfileLimits(ctx); e != nil {
 		s.log.Warn("profile limits unavailable", "error", e)
-	} else if ok && limits.Any() {
-		report.notice(profileLimitsNotice(limits))
+	} else if ok {
+		r.limited = limits.MaxPlaybackQuality != ""
+		if limits.Any() {
+			report.notice(profileLimitsNotice(limits))
+		}
 	}
 	settings := cfg // as configured, for the run schedule
 	cfg.Policy = cfg.policy(libs)
@@ -756,6 +763,7 @@ func (s *Server) execute(ctx context.Context, mode string, only map[string][]str
 		}()
 	}
 	read, state := map[string][]string{}, map[string]listed{}
+	reads := map[string]map[string]clean{}
 	// unwritable marks a run that skipped a library Silo cannot write to.
 	// The fix is a setting outside Silo, so the run does not count as the
 	// day's full run and the next hourly check tries again.
@@ -789,11 +797,16 @@ func (s *Server) execute(ctx context.Context, mode string, only map[string][]str
 		// Removals reported from here on may be missing from what is read.
 		before, _ := readSchedule(cfg.StateDir)
 		var inv siloapi.Inventory
+		var kept map[string][]Row // items that need nothing and were not read
 		var err error
+		known := before.Reads[lib.ID]
+		if fresh || before.Settings != settings.fingerprint() {
+			known = nil
+		}
 		if only != nil {
 			inv, err = api.InventoryItems(ctx, lib, only[lib.ID], progress)
 		} else {
-			inv, err = api.InventoryProgress(ctx, lib, progress)
+			inv, kept, err = s.readLibrary(r, lib, sources, known, progress)
 		}
 		if ctx.Err() != nil {
 			report.State = "cancelled"
@@ -823,8 +836,8 @@ func (s *Server) execute(ctx context.Context, mode string, only map[string][]str
 		for _, item := range inv.Items {
 			ids = append(ids, item.ID)
 		}
-		read[lib.ID] = ids
-		if !r.preview {
+		read[lib.ID], reads[lib.ID] = ids, map[string]clean{}
+		if !r.preview && kept == nil {
 			for _, src := range sources {
 				s.maintain(r, src, lib.ID)
 			}
@@ -839,7 +852,18 @@ func (s *Server) execute(ctx context.Context, mode string, only map[string][]str
 				return
 			}
 			s.setProgress("%s: checking %s, %d of %d items, %d downloaded", taskName(mode), lib.Name, i, len(inv.Items), report.Downloaded)
+			if inv.Listed[item.ID] {
+				for _, row := range kept[item.ID] {
+					report.add(row)
+				}
+				reads[lib.ID][item.ID] = known[item.ID]
+				continue
+			}
+			first := len(report.Rows)
 			s.processItem(r, inv, item, general, anime)
+			if c, ok := remember(&inv, item, report.Rows[first:]); ok && !report.Truncated {
+				reads[lib.ID][item.ID] = c
+			}
 		}
 	}
 	if unwritable {
@@ -857,7 +881,7 @@ func (s *Server) execute(ctx context.Context, mode string, only map[string][]str
 		for _, lib := range selected {
 			libIDs = append(libIDs, lib.ID)
 		}
-		if e := recordRun(settings, only == nil, read, state, libIDs); e != nil {
+		if e := recordRun(settings, only == nil, read, state, reads, libIDs); e != nil {
 			report.Errors = append(report.Errors, "cannot save the run schedule: "+e.Error())
 		}
 	}

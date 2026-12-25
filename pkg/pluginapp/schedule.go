@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"slices"
 	"strconv"
@@ -53,6 +54,9 @@ type schedule struct {
 	Listed map[string]listed `json:"listed,omitempty"`
 	// Removals counts the scans that reported missing files per library.
 	Removals map[string]int `json:"removals,omitempty"`
+	// Reads holds the items per library that full runs need not read again;
+	// see readLibrary. Without them the next full run reads every item.
+	Reads map[string]map[string]clean `json:"reads,omitempty"`
 }
 
 // listed is what a listing of a library found beside its known items.
@@ -107,6 +111,10 @@ func writeSchedule(stateDir string, s schedule) error {
 	if err != nil {
 		return err
 	}
+	if len(data) > maxScheduleBytes && s.Reads != nil {
+		s.Reads = nil
+		return writeSchedule(stateDir, s)
+	}
 	if len(data) > maxScheduleBytes {
 		return errors.New("run schedule exceeds its size limit")
 	}
@@ -148,7 +156,7 @@ func writeStateFile(stateDir, file string, data []byte) error {
 // that could not be read are not in read, so the next run for new items tries
 // them again; state says what a full run
 // found of each library beside the items it read.
-func recordRun(cfg Config, full bool, read map[string][]string, state map[string]listed, libs []string) error {
+func recordRun(cfg Config, full bool, read map[string][]string, state map[string]listed, reads map[string]map[string]clean, libs []string) error {
 	scheduleMu.Lock()
 	defer scheduleMu.Unlock()
 	saved, err := readSchedule(cfg.StateDir)
@@ -156,9 +164,17 @@ func recordRun(cfg Config, full bool, read map[string][]string, state map[string
 		saved = schedule{Known: map[string][]string{}}
 	}
 	if full {
+		if saved.Settings != cfg.fingerprint() {
+			saved.Reads = nil
+		}
 		saved.LastFullRun = time.Now().UTC()
 		saved.Settings = cfg.fingerprint()
 		known, listings := map[string][]string{}, map[string]listed{}
+		if saved.Reads == nil {
+			saved.Reads = map[string]map[string]clean{}
+		}
+		maps.Copy(saved.Reads, reads)
+		maps.DeleteFunc(saved.Reads, func(id string, _ map[string]clean) bool { return !slices.Contains(libs, id) })
 		for _, id := range libs {
 			if ids, ok := read[id]; ok {
 				known[id] = ids

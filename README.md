@@ -128,6 +128,14 @@ A folder that holds a video Silo does not list for the item is left alone, since
 
 Every run checks that the themes it downloaded are still there and unchanged. It reads a theme in full when its size, inode or timestamps changed since the last full read, and otherwise about once a month (every 23 to 30 days). An edited, replaced or deleted theme is therefore noticed by the next run, while damage that leaves no trace in the file's metadata, such as a failing disk, can take a month to show up. So can an edit on a file system that does not record when a file last changed, such as FAT, if it keeps the theme's size and modification time. A theme is always read in full before the plugin removes or replaces it.
 
+### How the plugin reads a library
+
+Before a full run downloads anything, it reads each item of a library from Silo, which takes three or more requests per item. It remembers the items it found nothing wrong with. On Silo versions whose administrator catalog listing includes file paths (November 2026 and later), scheduled runs then compare those items with that listing, which has 200 movies, series and episodes per request. An item that is unchanged and needs nothing is not read again: its theme is in place, its folder has your own theme, or the source has none. Everything else is still read in full, and an item is always read once more right before a file is saved.
+
+The listing leaves out the folder Silo recorded for each file and rows for files Silo lost. A change that shows only there, or an item Silo suddenly fails to return, goes unnoticed while the item needs nothing. To find those too, each item is read in full at least every 30 days, a few items each day. **Download now** and **Preview** on the Theme Songs page always read every item, as does the first run with changed settings.
+
+Every item is read in every run when Silo has no such listing, refuses it to the API key or fails while listing, and when the profile or the API key's account has a playback quality limit.
+
 ### When Silo is slow to answer
 
 Each request to Silo's API may take 30 seconds; **Silo API timeout** in the advanced settings changes that, from 10 to 300. A request that times out is sent once more, and one that fails with a broken connection or HTTP 502, 503 or 504 up to twice more.

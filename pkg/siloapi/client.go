@@ -87,6 +87,9 @@ type Inventory struct {
 	// are in none of the fields above. The resolver finds their videos on
 	// disk as unknown ones, so a folder they share is still refused.
 	Unread []Unread
+	// Listed holds the items known only from Silo's catalog listing; see
+	// ListFiles.
+	Listed map[string]bool
 
 	index *fileIndex // set by Index
 }
@@ -156,6 +159,8 @@ type ProfileLimits struct {
 	ExcludedTags     []string
 	MaxContentRating string
 	MaxAdvisoryAge   int
+	// MaxPlaybackQuality hides the files above it, but not their titles.
+	MaxPlaybackQuality string
 }
 
 // Any reports whether the profile has a limit that hides titles.
@@ -177,6 +182,7 @@ func (c *Client) ProfileLimits(ctx context.Context) (limits ProfileLimits, ok bo
 			ExcludedTags     []string `json:"excluded_tags"`
 			MaxContentRating string   `json:"max_content_rating"`
 			MaxAdvisoryAge   *int     `json:"max_advisory_age"`
+			MaxQuality       string   `json:"max_playback_quality"`
 		} `json:"items"`
 	}
 	if err := c.request(ctx, "/profiles", nil, "", &v); err != nil {
@@ -186,13 +192,40 @@ func (c *Client) ProfileLimits(ctx context.Context) (limits ProfileLimits, ok bo
 		if p.ID != id {
 			continue
 		}
-		limits = ProfileLimits{Name: p.Name, ExcludedTags: p.ExcludedTags, MaxContentRating: p.MaxContentRating}
+		limits = ProfileLimits{Name: p.Name, ExcludedTags: p.ExcludedTags, MaxContentRating: p.MaxContentRating, MaxPlaybackQuality: p.MaxQuality}
 		if p.MaxAdvisoryAge != nil {
 			limits.MaxAdvisoryAge = *p.MaxAdvisoryAge
 		}
 		return limits, true, nil
 	}
 	return ProfileLimits{}, false, nil
+}
+
+// accountQuality returns the playback quality limit of the API key's account,
+// from the account itself or its access group. Like a profile's own limit it
+// hides files, but GET /profiles does not show it.
+func (c *Client) accountQuality(ctx context.Context) (string, error) {
+	var me struct {
+		ID string `json:"id"`
+	}
+	if e := c.get(ctx, "/account/me", nil, &me); e != nil {
+		return "", e
+	}
+	var account struct {
+		ID     string `json:"id"`
+		Policy *struct {
+			MaxQuality *string `json:"max_playback_quality"`
+		} `json:"effective_policy"`
+	}
+	if me.ID != "" {
+		if e := c.get(ctx, "/admin/users/"+url.PathEscape(me.ID), nil, &account); e != nil {
+			return "", e
+		}
+	}
+	if me.ID == "" || account.ID != me.ID || account.Policy == nil || account.Policy.MaxQuality == nil {
+		return "", errors.New("Silo does not show the playback quality limit of the API key's account")
+	}
+	return *account.Policy.MaxQuality, nil
 }
 
 func (c *Client) get(ctx context.Context, route string, q url.Values, out any) error {
@@ -334,7 +367,7 @@ func pagesUntil[T any](ctx context.Context, c *Client, path string, q url.Values
 	if q == nil {
 		q = url.Values{}
 	}
-	if paginated {
+	if paginated && !q.Has("limit") {
 		q.Set("limit", "100")
 	}
 	seen := map[string]bool{}
@@ -456,30 +489,57 @@ func (c *Client) Inventory(ctx context.Context, lib Library) (Inventory, error) 
 // InventoryProgress reads a library and reports each item read. Items that
 // fail for a transient reason are listed as unread.
 func (c *Client) InventoryProgress(ctx context.Context, lib Library, progress func(done, total int)) (Inventory, error) {
-	inv := newInventory(lib)
+	items, e := c.Catalog(ctx, lib)
+	if e != nil {
+		return newInventory(lib), e
+	}
+	return c.ReadItems(ctx, items, newInventory(lib), nil, progress)
+}
+
+// Catalog lists the movies and series of a library in title order.
+func (c *Client) Catalog(ctx context.Context, lib Library) ([]Item, error) {
 	if !Eligible(lib) {
-		return inv, errors.New("unsupported library kind")
+		return nil, errors.New("unsupported library kind")
 	}
 	rows, e := pages[Item](ctx, c, "/catalog", url.Values{"library_id": {lib.ID}, "sort": {"title"}}, true)
 	if e != nil {
-		return inv, e
+		return nil, e
 	}
 	seen := map[string]bool{}
-	read := c.itemReader(ctx, &inv)
-	for i, row := range rows {
-		if progress != nil {
-			progress(i, len(rows))
-		}
+	var items []Item
+	for _, row := range rows {
 		if row.Type != "movie" && row.Type != "series" {
 			continue
 		}
 		if seen[row.ID] {
-			return inv, errors.New("duplicate catalog item")
+			return nil, errors.New("duplicate catalog item")
 		}
 		seen[row.ID] = true
-		if e := read(row.ID, row.Title); e != nil {
+		items = append(items, row)
+	}
+	return items, nil
+}
+
+// ReadItems reads each of items, except those keep reports, which it takes from
+// listed. After a failed read it reads the next item too, so that the failures
+// in a row that end the library mean the same as when every item is read.
+func (c *Client) ReadItems(ctx context.Context, items []Item, listed Inventory, keep func(id string) bool, progress func(done, total int)) (Inventory, error) {
+	inv := newInventory(listed.Library)
+	read := c.itemReader(ctx, &inv)
+	failed := false
+	for i, item := range items {
+		if progress != nil {
+			progress(i, len(items))
+		}
+		if keep != nil && keep(item.ID) && !failed {
+			inv.take(listed, item)
+			continue
+		}
+		unread := len(inv.Unread)
+		if e := read(item.ID, item.Title); e != nil {
 			return inv, e
 		}
+		failed = len(inv.Unread) > unread
 	}
 	return inv, nil
 }
@@ -557,7 +617,7 @@ func (c *Client) ItemInventory(ctx context.Context, lib Library, id string) (Inv
 }
 
 func newInventory(lib Library) Inventory {
-	return Inventory{Library: lib, Seasons: map[string][]Season{}, Refusals: map[string]string{}, Unmatched: map[string][]File{}}
+	return Inventory{Library: lib, Seasons: map[string][]Season{}, Refusals: map[string]string{}, Unmatched: map[string][]File{}, Listed: map[string]bool{}}
 }
 
 // itemReader returns a function that adds one item to inv. An item that fails

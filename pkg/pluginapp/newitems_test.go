@@ -284,7 +284,7 @@ func TestUnreadItemIsRetriedDespiteRemoval(t *testing.T) {
 		t.Fatalf("after the full run: %+v, %v", saved.Listed, err)
 	}
 	// Newer known items put the unread one on the second page.
-	if err := recordRun(s.cfg, false, map[string][]string{"lib": silo.listOnly(120)}, nil, nil); err != nil {
+	if err := recordRun(s.cfg, false, map[string][]string{"lib": silo.listOnly(120)}, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	silo.mu.Lock()
@@ -335,9 +335,9 @@ func TestStoppedRunLeavesItemsUnread(t *testing.T) {
 	cfg := Config{StateDir: t.TempDir()}
 	full := map[string][]string{"lib": {"a"}, "other": {"x"}}
 	if err := errors.Join(
-		recordRun(cfg, true, full, nil, []string{"lib", "other"}),
+		recordRun(cfg, true, full, nil, nil, []string{"lib", "other"}),
 		recordListing(cfg, map[string]listed{"lib": {Unread: []string{"b", "c"}}}),
-		recordRun(cfg, false, map[string][]string{"lib": {"b"}}, nil, []string{"lib", "other"}),
+		recordRun(cfg, false, map[string][]string{"lib": {"b"}}, nil, nil, []string{"lib", "other"}),
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -346,7 +346,7 @@ func TestStoppedRunLeavesItemsUnread(t *testing.T) {
 		t.Fatalf("%+v", saved)
 	}
 	// A full run that could not read the library keeps what was known of it.
-	if err := recordRun(cfg, true, map[string][]string{"other": {"x"}}, nil, []string{"lib", "other"}); err != nil {
+	if err := recordRun(cfg, true, map[string][]string{"other": {"x"}}, nil, nil, []string{"lib", "other"}); err != nil {
 		t.Fatal(err)
 	}
 	saved, _ = readSchedule(cfg.StateDir)
