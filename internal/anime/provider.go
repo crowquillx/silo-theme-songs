@@ -620,8 +620,15 @@ func (a *Adapter) Select(ctx context.Context, t pluginapp.Target) ([]pluginapp.C
 		return nil, e
 	}
 	all := []animethemes.Anime{}
+	// An anime can list several AniDB IDs; the mapped one is its provenance.
+	mappedID := map[int]int{}
 	for _, id := range ids {
-		all = append(all, found[id]...)
+		for _, v := range found[id] {
+			if _, ok := mappedID[v.ID]; !ok {
+				mappedID[v.ID] = id
+			}
+			all = append(all, v)
+		}
 	}
 	override := a.config.SelectionOverrides[targetKey(t)]
 	opts := animethemes.Options{OP: enabled(a.config.OP), ED: enabled(a.config.ED), AllDistinct: a.config.AllDistinct || len(override) > 0, AllowSpoiler: a.config.AllowSpoiler, AllowNSFW: a.config.AllowNSFW, AllowOverlap: a.config.AllowOverlap}
@@ -645,7 +652,8 @@ func (a *Adapter) Select(ctx context.Context, t pluginapp.Target) ([]pluginapp.C
 		if title == "" {
 			title = fmt.Sprintf("%s%d", c.Type, c.Sequence)
 		}
-		out = append(out, pluginapp.Candidate{ID: id, Title: title, URL: c.URL, Extension: c.Extension, Provenance: fmt.Sprintf("%s:%s;anidb:%d;anime:%d", provenanceByID[c.AniDBID], mapped.Provenance.SHA256, c.AniDBID, c.AnimeID)})
+		anidb := mappedID[c.AnimeID]
+		out = append(out, pluginapp.Candidate{ID: id, Title: title, URL: c.URL, Extension: c.Extension, Provenance: fmt.Sprintf("%s:%s;anidb:%d;anime:%d", provenanceByID[anidb], mapped.Provenance.SHA256, anidb, c.AnimeID)})
 	}
 	if len(override) > 0 {
 		found := map[string]bool{}

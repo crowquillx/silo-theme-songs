@@ -331,3 +331,16 @@ func TestAudioExtensionFromBasename(t *testing.T) {
 		}
 	}
 }
+
+func TestRepeatedAnimeKeepsOneVariantPerTheme(t *testing.T) {
+	video := func(id int) Video {
+		return Video{ID: id, Overlap: "None", Audio: &Audio{ID: id, Link: "https://cdn.example/a.ogg", Filename: "a.ogg", Size: 100}}
+	}
+	a := Anime{ID: 1, Resources: []Resource{{ExternalID: 1, Site: "AniDB"}}, Themes: []Theme{{ID: 5, Type: "OP", Entries: []Entry{{ID: 1, Videos: []Video{video(1), video(2)}}}}}}
+	if got := Select([]Anime{a, a}, Options{OP: true}); len(got) != 1 || got[0].AudioID != 1 {
+		t.Fatalf("one variant: %+v", got)
+	}
+	if got := Select([]Anime{a, a}, Options{OP: true, AllDistinct: true}); len(got) != 2 {
+		t.Fatalf("all variants: %+v", got)
+	}
+}

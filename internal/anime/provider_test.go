@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/crowquillx/silo-theme-songs/internal/mapping"
@@ -172,5 +173,25 @@ func TestShokoFileNamesIdentifySeasons(t *testing.T) {
 	claimed, e := a.Claims(context.Background(), []pluginapp.Target{{Item: item}, season(2, named(1001, 1))})
 	if e != nil || !claimed {
 		t.Fatalf("Claims = %v, %v", claimed, e)
+	}
+}
+
+func TestProvenanceNamesTheMappedAniDBID(t *testing.T) {
+	dir := t.TempDir()
+	writeState(t, dir, map[string]string{"anibridge-v3.json": `{"$meta":{"schema_version":"3"},"tvdb_show:10:s1":{"anidb:1002:R":{"1-12":"1-12"}}}`})
+	p, e := New(pluginapp.Config{StateDir: dir, FFprobe: "ffprobe"})
+	if e != nil {
+		t.Fatal(e)
+	}
+	a := p.(*Adapter)
+	useSaved(a)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"data":{"findAnimeByExternalSite":[{"id":1,"resources":{"nodes":[{"site":"ANIDB","externalId":1001},{"site":"ANIDB","externalId":1002}]},"animethemes":[{"id":5,"type":"OP","sequence":1,"slug":"OP1","animethemeentries":[{"id":6,"videos":{"nodes":[{"id":7,"overlap":"NONE","audio":{"id":7,"link":"https://a.animethemes.moe/op.ogg","basename":"op.ogg","size":100}}]}}]}]}]}}`)
+	}))
+	defer srv.Close()
+	a.themes.BaseURL, a.themes.HTTP = srv.URL, srv.Client()
+	got, e := a.Select(context.Background(), season("10", "", 1))
+	if e != nil || len(got) != 1 || !strings.HasPrefix(got[0].Provenance, "anibridge:") || !strings.HasSuffix(got[0].Provenance, ";anidb:1002;anime:1") {
+		t.Fatalf("candidates %+v, %v", got, e)
 	}
 }

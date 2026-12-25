@@ -72,11 +72,11 @@ type Anime struct {
 	Themes    []Theme
 }
 type Candidate struct {
-	AnimeID, AniDBID, ThemeID, EntryID, VideoID, AudioID int
-	Type                                                 string
-	Sequence                                             int
-	Title, URL, Filename, Extension, MIMEType            string
-	Size                                                 int64
+	AnimeID, ThemeID, EntryID, VideoID, AudioID int
+	Type                                        string
+	Sequence                                    int
+	Title, URL, Filename, Extension, MIMEType   string
+	Size                                        int64
 }
 type Options struct{ OP, ED, AllDistinct, AllowSpoiler, AllowNSFW, AllowOverlap bool }
 
@@ -546,17 +546,15 @@ func rank(v Video) int {
 	}
 	return n
 }
-func aniDBID(a Anime) int {
-	for _, r := range a.Resources {
-		if strings.EqualFold(r.Site, "AniDB") {
-			return r.ExternalID
-		}
-	}
-	return 0
+func hasAniDBID(a Anime) bool {
+	return slices.ContainsFunc(a.Resources, func(r Resource) bool {
+		return strings.EqualFold(r.Site, "AniDB") && validID(r.ExternalID)
+	})
 }
 
 // Select returns at most one safe audio variant per theme unless AllDistinct
-// is enabled. Identity is theme ID plus audio ID, independent of list order.
+// is enabled, also when an anime is listed more than once. Identity is theme ID
+// plus audio ID, independent of list order.
 func Select(anime []Anime, opts Options) []Candidate {
 	type ranked struct {
 		Candidate
@@ -564,8 +562,9 @@ func Select(anime []Anime, opts Options) []Candidate {
 	}
 	var out []Candidate
 	seen := map[string]bool{}
+	done := map[int]bool{}
 	for _, a := range anime {
-		if a.ID <= 0 || aniDBID(a) <= 0 {
+		if a.ID <= 0 || !hasAniDBID(a) {
 			continue
 		}
 		for _, t := range a.Themes {
@@ -588,12 +587,16 @@ func Select(anime []Anime, opts Options) []Candidate {
 					if v.ID <= 0 || !opts.AllowOverlap && !strings.EqualFold(v.Overlap, "None") || v.Audio == nil || audioExt(*v.Audio) == "" {
 						continue
 					}
-					choices = append(choices, ranked{Candidate{AnimeID: a.ID, AniDBID: aniDBID(a), ThemeID: t.ID, EntryID: entry.ID, VideoID: v.ID, AudioID: v.Audio.ID, Type: t.Type, Sequence: seq, Title: t.Slug, URL: v.Audio.Link, Filename: v.Audio.Filename, Extension: audioExt(*v.Audio), MIMEType: v.Audio.MIMEType, Size: v.Audio.Size}, rank(v)})
+					choices = append(choices, ranked{Candidate{AnimeID: a.ID, ThemeID: t.ID, EntryID: entry.ID, VideoID: v.ID, AudioID: v.Audio.ID, Type: t.Type, Sequence: seq, Title: t.Slug, URL: v.Audio.Link, Filename: v.Audio.Filename, Extension: audioExt(*v.Audio), MIMEType: v.Audio.MIMEType, Size: v.Audio.Size}, rank(v)})
 				}
 			}
 			slices.SortFunc(choices, func(x, y ranked) int {
 				return cmp.Or(x.rank-y.rank, x.EntryID-y.EntryID, x.AudioID-y.AudioID, x.VideoID-y.VideoID)
 			})
+			if len(choices) == 0 || done[t.ID] {
+				continue
+			}
+			done[t.ID] = true
 			for _, ch := range choices {
 				key := fmt.Sprintf("%d:%d", t.ID, ch.AudioID)
 				if seen[key] {
