@@ -2,8 +2,10 @@ package pluginapp
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -274,5 +276,38 @@ func TestAnimeObsoleteSelectionNeedsOperatorReview(t *testing.T) {
 	reportObsolete(&report, records, []destinations.Destination{d}, []Candidate{{ID: "theme:old"}})
 	if len(report.Rows) != 0 {
 		t.Fatalf("selected managed theme marked obsolete: %+v", report.Rows)
+	}
+}
+
+// Checking a library saves its stamps, so the next run need not read every
+// theme again. Here a stamp that does not match its theme must be dropped.
+func TestRunSavesStamps(t *testing.T) {
+	silo := newFakeSilo(t, "movies")
+	silo.addMovie("movie:1", "Movie")
+	p := &fakeProvider{staged: stagedAudio(t)}
+	s, cfg := newTestServer(t, silo, p, nil)
+	if err := s.ConfigureLocal(context.Background(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	if report := s.Execute(context.Background(), "sync", nil); report.Downloaded != 1 {
+		t.Fatalf("report=%+v", report)
+	}
+	r := s.general.engine.Records()[0]
+	s.Close()
+	// The key names the record and its content, as in package engine.
+	key := sha256.Sum256(fmt.Appendf(nil, "%s\x00%s\x00%s\x00%s\x00%d", r.LibraryID, r.LocalPath, r.Filename, r.Checksum, r.Size))
+	path := filepath.Join(cfg.StateDir, "stamps.json")
+	if err := os.WriteFile(path, fmt.Appendf(nil, `{"version":1,"stamps":{"%x":{"inode":1}}}`, key[:16]), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s, _ = newTestServer(t, silo, p, nil)
+	if err := s.ConfigureLocal(context.Background(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	if report := s.Execute(context.Background(), "sync", nil); len(report.Errors) != 0 {
+		t.Fatalf("report=%+v", report)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != `{"version":1,"stamps":{}}` {
+		t.Fatalf("stamps %s, %v", data, err)
 	}
 }

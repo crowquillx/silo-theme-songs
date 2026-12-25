@@ -240,6 +240,42 @@ func TestReadAheadFallsBack(t *testing.T) {
 	}
 }
 
+// A planned season whose folder is refused is never looked up. After its batches
+// failed it cannot join another, and the seasons behind it still must.
+func TestReadAheadPassesOverUnusedLookups(t *testing.T) {
+	const n = 200
+	s := newAheadServer(t)
+	s.fail = func(w http.ResponseWriter, _ int, ids []int) bool {
+		return slices.Contains(ids, 1002) && refuse(w)
+	}
+	c := s.client()
+	planned := append(seasons(n), make([]int, aheadSize+1)) // and one too big for any batch
+	for i := range planned[n] {
+		planned[n][i] = 5001 + i
+	}
+	planned[2], planned[n] = planned[n], planned[2]
+	rest := planned
+	c.ReadAhead(func() []int {
+		if len(rest) == 0 {
+			return nil
+		}
+		ids := rest[0]
+		rest = rest[1:]
+		return ids
+	})
+	for i, ids := range planned {
+		if i == 1 || i == 2 {
+			continue
+		}
+		if _, e := c.LookupAniDB(context.Background(), ids); e != nil {
+			t.Fatal(ids, e)
+		}
+	}
+	if s.calls > 20 {
+		t.Fatalf("%d requests for %d seasons", s.calls, n)
+	}
+}
+
 // An anime with more pages is left to its own lookup, which has the whole page
 // budget, so many of them in one batch cannot use it up.
 func TestReadAheadLeavesPagesToTheLookup(t *testing.T) {

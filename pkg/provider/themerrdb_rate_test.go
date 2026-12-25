@@ -32,6 +32,38 @@ func TestThemerrDBCooldownSurvivesNewClient(t *testing.T) {
 	}
 }
 
+// A pause ThemerrDB asks for is kept without counting as further failures, and
+// lookups go on once it is over.
+func TestSavedLookupsKeepRetryAfter(t *testing.T) {
+	var calls atomic.Int32
+	limited := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Retry-After", "600")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer limited.Close()
+	db := &ThemerrDB{BaseURL: limited.URL, StateDir: t.TempDir()}
+	db.BeginRun(true)
+	for _, id := range []string{"1", "2", "3", "4", "5"} {
+		if _, err := db.Lookup(context.Background(), Movie, id); !IsCode(err, Transient) {
+			t.Fatalf("lookup %s: %v", id, err)
+		}
+	}
+	wait := time.Until(db.saved.probeAt)
+	if calls.Load() != 1 || db.saved.failures != 1 || wait < 590*time.Second || wait > 600*time.Second || !db.Missed() {
+		t.Fatalf("requests=%d failures=%d next in %s", calls.Load(), db.saved.failures, wait)
+	}
+	// The pause belongs to the server, so another one stands in for its end.
+	healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Write([]byte(`{"youtube_theme_url":"https://youtu.be/abcdefghijk"}`))
+	}))
+	defer healthy.Close()
+	db.BaseURL, db.saved.probeAt = healthy.URL, time.Now()
+	if _, err := db.Lookup(context.Background(), Movie, "6"); err != nil || db.saved.failures != 0 {
+		t.Fatalf("after the pause: %v", err)
+	}
+}
+
 func TestDefaultThemerrDBHost(t *testing.T) {
 	if defaultDBURL != "https://themerr.lizardbyte.dev/ThemerrDB" {
 		t.Fatalf("default ThemerrDB endpoint = %s", defaultDBURL)

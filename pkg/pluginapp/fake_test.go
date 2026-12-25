@@ -281,3 +281,39 @@ func newTestServer(t *testing.T, silo *fakeSilo, general, anime Provider) (*Serv
 	cfg.BaseURL, cfg.APIKey, cfg.ProfileID, cfg.StateDir = silo.URL, "fixture-secret", "primary", t.TempDir()
 	return s, cfg
 }
+
+// lookupProvider is a general provider that asks an outside service.
+type lookupProvider struct {
+	fakeProvider
+	selects int
+	// current replaces the candidate at download time when set.
+	current    *Candidate
+	confirmErr error
+	confirms   int
+	runs       []bool
+	ended      []bool
+}
+
+func (p *lookupProvider) UsesLookup(t Target) bool { return t.Item.Title != "No lookup" }
+func (p *lookupProvider) BeginRun(full bool)       { p.runs = append(p.runs, full) }
+func (p *lookupProvider) EndRun(complete bool) error {
+	p.ended = append(p.ended, complete)
+	return nil
+}
+func (p *lookupProvider) Status() []string { return []string{"lookup status"} }
+
+func (p *lookupProvider) Select(ctx context.Context, t Target) ([]Candidate, error) {
+	p.selects++
+	return p.fakeProvider.Select(ctx, t)
+}
+
+func (p *lookupProvider) Confirm(_ context.Context, _ Target, c Candidate) (Candidate, error) {
+	p.confirms++
+	if p.confirmErr != nil {
+		return c, p.confirmErr
+	}
+	if p.current != nil {
+		return *p.current, nil
+	}
+	return c, nil
+}
