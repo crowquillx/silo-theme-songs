@@ -131,6 +131,7 @@ func TestFolderChangedAfterScanKeepsThemes(t *testing.T) {
 	for _, change := range []bool{false, true} {
 		ctx := context.Background()
 		silo := newFakeSilo(t, "series")
+		silo.noListing = true // or the second run notices before it scans
 		show := silo.addSeries("series:1", "Show", "100")
 		season := silo.addSeason(show, 2)
 		both := []Candidate{{ID: "op1", Title: "OP1", Extension: "ogg"}, {ID: "ed1", Title: "ED1", Extension: "ogg"}}

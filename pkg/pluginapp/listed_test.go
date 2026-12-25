@@ -237,7 +237,7 @@ func (w *world) state(t *testing.T) map[string]any {
 	t.Helper()
 	state := map[string]any{}
 	for path, v := range w.stateFiles(t) {
-		if path == "stamps.json" {
+		if filepath.Base(path) == "stamps.json" {
 			continue // file times and inodes
 		}
 		if path == scheduleFile {
@@ -607,20 +607,36 @@ func TestDeadLinkOfUnchangedItem(t *testing.T) {
 	}
 }
 
+// An item refused for something that the listing does not show is refused
+// again by the next run, also when it has a theme.
+func TestRefusedItemStaysRefused(t *testing.T) {
+	w := settledWorld(t, true, 2)
+	group := filepath.Join(w.silo.root, "Group")
+	w.silo.add("movie:deep", "movie", "Deep", fakeVideo{id: "deep", path: "Group/Deep/movie.mkv", season: -1, root: group})
+	w.silo.write("Group/Deep/theme.mp3")
+	w.cfg.Policy.Overrides = map[string]string{"lib/movie:deep/-1/" + group: filepath.Join(group, "Deep")}
+	if err := w.server.ConfigureLocal(context.Background(), w.cfg); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		if got := actions(w.sync()); !strings.Contains(got, "deep refused") {
+			t.Fatal(got)
+		}
+	}
+}
+
 // A file that Silo lost and that is back on disk refuses its item, as after a
 // full read.
 func TestLostFileReturns(t *testing.T) {
 	w := settledWorld(t, true, 2)
 	item := w.silo.item("movie:000")
-	path := filepath.Join(item.dir, "old.mkv")
+	path := filepath.Join(w.silo.root, "Elsewhere", "old.mkv")
 	item.videos = append(item.videos, fakeVideo{id: "old", path: path, season: -1, missing: true})
 	w.sync()
 	if n := w.requests("/admin/items/", func() { w.sync() }); n != 0 {
 		t.Fatalf("read items %d times", n)
 	}
-	if err := os.WriteFile(path, []byte("video"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	w.silo.write("Elsewhere/old.mkv")
 	if got := actions(w.sync()); got != "000 refused, 001 source_unavailable" {
 		t.Fatal(got)
 	}
