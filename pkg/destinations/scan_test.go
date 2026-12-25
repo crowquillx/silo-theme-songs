@@ -294,9 +294,10 @@ func randomTree(t *testing.T, r *rand.Rand, base string) *tree {
 		}
 		tr.inv.Unmatched["show"] = []siloapi.File{{ID: "u", LibraryID: "1", Path: server(path)}}
 	}
-	if chance(.05) {
+	if chance(.1) {
+		// A folder can refuse to be listed, or be listed but not entered.
 		dir := pick(dirs...)
-		if os.Chmod(dir, 0311) == nil {
+		if os.Chmod(dir, []os.FileMode{0311, 0644}[r.Intn(2)]) == nil {
 			tr.locked = append(tr.locked, dir)
 		}
 	}
@@ -339,6 +340,34 @@ func TestScanIsNoProofAfterAChange(t *testing.T) {
 				t.Fatal("Reset kept what was read")
 			}
 		})
+	}
+}
+
+// A folder that lists but cannot be entered could hide an ignore file that
+// was not there to list, so it is refused as when each file was looked for.
+func TestFolderThatCannotBeEntered(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root can enter every folder")
+	}
+	for _, name := range []string{"", "a.txt"} {
+		p, inv, item := fixture(t)
+		dir := filepath.Join(p.AllowedRoots[0], "Show", "Extras")
+		if e := os.Mkdir(dir, 0755); e != nil {
+			t.Fatal(e)
+		}
+		if name != "" {
+			if e := os.WriteFile(filepath.Join(dir, name), nil, 0644); e != nil {
+				t.Fatal(e)
+			}
+		}
+		if e := os.Chmod(dir, 0644); e != nil {
+			t.Fatal(e)
+		}
+		_, e := p.Resolve(inv, item, nil)
+		os.Chmod(dir, 0755)
+		if !errors.Is(e, fs.ErrPermission) || !strings.HasPrefix(e.Error(), "read .nomedia: ") {
+			t.Errorf("folder holding %q: %v", name, e)
+		}
 	}
 }
 

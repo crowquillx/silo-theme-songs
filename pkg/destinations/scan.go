@@ -18,7 +18,7 @@ var (
 // Scan resolves one item's destinations and reads its folders only once, for
 // all its seasons. What it read goes out of date, so it only decides what to
 // try: Policy.Resolve must prove a destination again before anything is
-// written there. A Scan is not safe for concurrent use.
+// written or removed there. A Scan is not safe for concurrent use.
 type Scan struct {
 	policy Policy
 	inv    siloapi.Inventory
@@ -74,14 +74,21 @@ func (s *Scan) checkLocal(path string) error {
 }
 
 // readRules lists dir and reads the ignore files it holds. A folder that
-// cannot be listed can still be one that its ignore files exclude.
+// cannot be listed can still be one that its ignore files exclude, and one
+// that can be listed but not entered refuses every lookup, which looking up
+// "." shows. In both cases each ignore file is looked for. "." comes first
+// because listing a folder makes network mounts ask for its attributes again.
 func (s *Scan) readRules(inherited []ignoreRules, dir string) (rules []ignoreRules, skip bool, err error) {
+	_, enterErr := os.Lstat(dir + "/.")
 	entries, listErr := s.ReadDir(dir)
 	if listErr != nil {
 		if rules, skip, err = folderRules(inherited, dir, nil); err == nil && !skip {
 			err = listErr
 		}
 		return rules, skip, err
+	}
+	if enterErr != nil {
+		entries = nil
 	}
 	return folderRules(inherited, dir, entries)
 }

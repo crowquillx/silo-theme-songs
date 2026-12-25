@@ -253,7 +253,7 @@ func (e *UnknownSymlinkError) Error() string {
 }
 
 // Resolve reads the item's folders afresh, so it is the proof to use just
-// before writing.
+// before writing or removing.
 func (p Policy) Resolve(inv siloapi.Inventory, item siloapi.Item, season *siloapi.Season) ([]Destination, error) {
 	return p.Scan(inv, item).Resolve(season)
 }
