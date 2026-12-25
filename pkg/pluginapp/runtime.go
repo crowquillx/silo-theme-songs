@@ -866,6 +866,10 @@ func (s *Server) execute(ctx context.Context, mode string, only map[string][]str
 			}
 		}
 	}
+	if ctx.Err() != nil {
+		report.State = "cancelled"
+		return
+	}
 	if unwritable {
 		report.Errors = append(report.Errors, "Silo's Docker Compose file mounts media read-only; remove :ro from the media volume and recreate the container.")
 	}

@@ -1123,3 +1123,18 @@ func TestProfileLimitsNotice(t *testing.T) {
 		}
 	}
 }
+
+func TestCancelDuringLastItemIsNotRecorded(t *testing.T) {
+	silo := newFakeSilo(t, "movies")
+	silo.addMovie("movie:1", "Movie")
+	ctx, cancel := context.WithCancel(context.Background())
+	p := &fakeProvider{onFetch: cancel, fetchErr: context.Canceled}
+	s, cfg := newTestServer(t, silo, p, nil)
+	if err := s.ConfigureLocal(context.Background(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	r := s.Execute(ctx, "sync", nil)
+	if saved, err := readSchedule(cfg.StateDir); r.State != "cancelled" || err != nil || !saved.LastFullRun.IsZero() || p.calls.Load() != 1 {
+		t.Fatalf("state %s, schedule %+v %v", r.State, saved, err)
+	}
+}
