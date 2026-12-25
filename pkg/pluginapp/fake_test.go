@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,7 +31,8 @@ type fakeSilo struct {
 	libType string
 
 	mu sync.Mutex
-	// items are listed in the catalog in order.
+	// items are listed in the catalog in order, or the last one first when
+	// asked for the last added.
 	items []*fakeItem
 	// owners maps theme owner IDs (items and seasons) to their folders.
 	owners map[string]string
@@ -45,6 +48,13 @@ type fakeSilo struct {
 	served func(path string)
 	// profile is the primary profile GET /profiles lists.
 	profile map[string]any
+	// listings are the catalog pages asked for, as "sort cursor".
+	listings []string
+	// drop breaks the connection of a request it returns true for.
+	drop func(path string) bool
+	// refuseNewest and inexact stand for a Silo without the added_at sort or
+	// an exact total.
+	refuseNewest, inexact bool
 	// failed is a path that answers HTTP 500; a final * stands for any rest.
 	failed string
 	// failStatus is what failed paths answer instead of HTTP 500.
@@ -258,6 +268,9 @@ func (f *fakeSilo) serve(w http.ResponseWriter, r *http.Request) {
 	if f.served != nil {
 		defer f.served(path)
 	}
+	if f.drop != nil && f.drop(path) {
+		panic(http.ErrAbortHandler)
+	}
 	switch {
 	case f.failed != "" && (path == f.failed || strings.HasSuffix(f.failed, "*") && strings.HasPrefix(path, strings.TrimSuffix(f.failed, "*"))):
 		if f.failStatus == http.StatusTooManyRequests {
@@ -312,13 +325,7 @@ func (f *fakeSilo) serve(w http.ResponseWriter, r *http.Request) {
 			map[string]any{"id": "music", "name": "Music", "type": "music", "enabled": true, "paths": []string{"/music"}},
 		}})
 	case path == "/catalog":
-		rows := []any{}
-		for _, item := range f.items {
-			if !item.hidden {
-				rows = append(rows, map[string]any{"content_id": item.id, "type": item.kind, "title": item.title, "tvdb_id": item.tvdb})
-			}
-		}
-		send(map[string]any{"items": rows, "page": map[string]any{"has_more": false}})
+		f.catalog(w, r.URL.Query())
 	case strings.HasPrefix(path, "/catalog/items/") && strings.HasSuffix(path, "/versions"):
 		item := f.item(strings.TrimSuffix(strings.TrimPrefix(path, "/catalog/items/"), "/versions"))
 		versions := []any{}
@@ -388,6 +395,43 @@ func (f *fakeSilo) serve(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// catalog answers one page. As in Silo, a cursor names the last row of its
+// page and leaves out items added after the first page.
+func (f *fakeSilo) catalog(w http.ResponseWriter, q url.Values) {
+	sort, cursor := q.Get("sort"), q.Get("cursor")
+	f.listings = append(f.listings, strings.TrimSpace(sort+" "+cursor))
+	if f.refuseNewest && sort != "title" {
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		return
+	}
+	shown := slices.DeleteFunc(slices.Clone(f.items), func(i *fakeItem) bool { return i.hidden })
+	size, after := len(shown), ""
+	if cursor != "" {
+		n, id, _ := strings.Cut(cursor, "/")
+		size, _ = strconv.Atoi(n)
+		after = id
+	}
+	items := shown[:min(size, len(shown))]
+	if sort == "-added_at" {
+		slices.Reverse(items)
+	}
+	total := len(items)
+	if after != "" {
+		items = items[slices.IndexFunc(items, func(i *fakeItem) bool { return i.id == after })+1:]
+	}
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	page := map[string]any{"has_more": len(items) > limit}
+	if len(items) > limit {
+		items = items[:limit]
+		page["next_cursor"] = fmt.Sprintf("%d/%s", size, items[limit-1].id)
+	}
+	rows := []any{}
+	for _, item := range items {
+		rows = append(rows, map[string]any{"content_id": item.id, "type": item.kind, "title": item.title, "tvdb_id": item.tvdb})
+	}
+	json.NewEncoder(w).Encode(map[string]any{"items": rows, "page": page, "total": total, "total_exact": !f.inexact})
+}
+
 type fakeProvider struct {
 	staged     string
 	calls      atomic.Int32
@@ -446,4 +490,40 @@ func newTestServer(t *testing.T, silo *fakeSilo, general, anime Provider) (*Serv
 	cfg := Defaults()
 	cfg.BaseURL, cfg.APIKey, cfg.ProfileID, cfg.StateDir = silo.URL, "fixture-secret", "primary", t.TempDir()
 	return s, cfg
+}
+
+// lookupProvider is a general provider that asks an outside service.
+type lookupProvider struct {
+	fakeProvider
+	selects int
+	// current replaces the candidate at download time when set.
+	current    *Candidate
+	confirmErr error
+	confirms   int
+	runs       []bool
+	ended      []bool
+}
+
+func (p *lookupProvider) UsesLookup(t Target) bool { return t.Item.Title != "No lookup" }
+func (p *lookupProvider) BeginRun(full bool)       { p.runs = append(p.runs, full) }
+func (p *lookupProvider) EndRun(complete bool) error {
+	p.ended = append(p.ended, complete)
+	return nil
+}
+func (p *lookupProvider) Status() []string { return []string{"lookup status"} }
+
+func (p *lookupProvider) Select(ctx context.Context, t Target) ([]Candidate, error) {
+	p.selects++
+	return p.fakeProvider.Select(ctx, t)
+}
+
+func (p *lookupProvider) Confirm(_ context.Context, _ Target, c Candidate) (Candidate, error) {
+	p.confirms++
+	if p.confirmErr != nil {
+		return c, p.confirmErr
+	}
+	if p.current != nil {
+		return *p.current, nil
+	}
+	return c, nil
 }

@@ -642,3 +642,55 @@ func TestInventoryStopsWhenSiloIsUnavailableOrRefuses(t *testing.T) {
 		}
 	}
 }
+
+// NewestItemIDs asks for the movies and series last added, stops when told
+// to, and lists the whole library when Silo refuses the sort.
+func TestNewestItemIDs(t *testing.T) {
+	var refuse, inexact bool
+	var asked []string
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		asked = append(asked, q.Get("sort")+q.Get("cursor"))
+		if q.Get("sort") == "title" {
+			fmt.Fprint(w, `{"items":[{"content_id":"a","type":"movie"},{"content_id":"b","type":"series"},{"content_id":"book","type":"ebook"}],"page":{"has_more":false}}`)
+			return
+		}
+		if refuse || q.Get("sort") != "-added_at" || q.Get("type") != "video" || q.Get("library_id") != "lib" || q.Get("limit") != "100" {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			return
+		}
+		if q.Get("cursor") == "" {
+			fmt.Fprintf(w, `{"items":[{"content_id":"b","type":"series"}],"page":{"has_more":true,"next_cursor":"2"},"total":2,"total_exact":%t}`, !inexact)
+			return
+		}
+		fmt.Fprint(w, `{"items":[{"content_id":"a","type":"movie"}],"page":{"has_more":false},"total":2,"total_exact":true}`)
+	}))
+	defer s.Close()
+	c, err := New(s.URL, "key", "primary")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []struct {
+		name            string
+		enough          bool
+		refuse, inexact bool
+		ids, asked      []string
+		all             bool
+	}{
+		{"stops", true, false, false, []string{"b"}, []string{"-added_at"}, false},
+		{"reads on", false, false, false, []string{"b", "a"}, []string{"-added_at", "-added_at2"}, true},
+		{"total not exact", true, false, true, []string{"b", "a"}, []string{"-added_at", "-added_at2"}, true},
+		{"refused", true, true, false, []string{"a", "b"}, []string{"-added_at", "title"}, true},
+	} {
+		refuse, inexact, asked = v.refuse, v.inexact, nil
+		ids, all, err := c.NewestItemIDs(context.Background(), Library{ID: "lib", Type: "mixed"}, func(page []string, total int) bool {
+			if total != 2 || len(page) != 1 {
+				t.Errorf("%s: asked about %v of %d", v.name, page, total)
+			}
+			return v.enough
+		})
+		if err != nil || all != v.all || !reflect.DeepEqual(ids, v.ids) || !reflect.DeepEqual(asked, v.asked) {
+			t.Errorf("%s: %v, all %t, %v, asked %v", v.name, ids, all, err, asked)
+		}
+	}
+}

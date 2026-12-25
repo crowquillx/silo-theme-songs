@@ -25,6 +25,7 @@ import (
 const protocol = 1
 const maxAudioBytes int64 = 512 << 20
 const maxRecords = 10000
+const maxStateBytes = 16 << 20
 
 type Status string
 
@@ -78,6 +79,12 @@ type Engine struct {
 	provider string
 	state    state
 	closed   bool
+
+	// stamps are keyed by stampKey; stampsChanged marks unsaved ones.
+	stamps        map[string]stamp
+	stampsChanged bool
+	// now is replaced in tests.
+	now func() time.Time
 }
 
 var namePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,159}\.(mp3|m4a|m4b|flac|ogg|opus|wav|aac)$`)
@@ -113,7 +120,7 @@ func Open(stateDir, provider string) (*Engine, error) {
 		root.Close()
 		return nil, errors.New("state already open by another process")
 	}
-	e := &Engine{root: root, lock: lock, provider: provider}
+	e := &Engine{root: root, lock: lock, provider: provider, stamps: loadStamps(root), now: time.Now}
 	f, err := root.OpenFile("state.json", os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if errors.Is(err, os.ErrNotExist) {
 		e.state = state{Version: protocol}
@@ -124,12 +131,12 @@ func Open(stateDir, provider string) (*Engine, error) {
 		return nil, err
 	}
 	info, err = f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 16<<20 {
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxStateBytes {
 		f.Close()
 		e.Close()
 		return nil, errors.New("invalid engine state")
 	}
-	data, err := io.ReadAll(io.LimitReader(f, (16<<20)+1))
+	data, err := io.ReadAll(io.LimitReader(f, maxStateBytes+1))
 	closeErr := f.Close()
 	if err == nil {
 		err = closeErr
@@ -138,7 +145,7 @@ func Open(stateDir, provider string) (*Engine, error) {
 		e.Close()
 		return nil, err
 	}
-	if len(data) > 16<<20 || json.Unmarshal(data, &e.state) != nil || e.state.Version != protocol || len(e.state.Records) > maxRecords {
+	if len(data) > maxStateBytes || json.Unmarshal(data, &e.state) != nil || e.state.Version != protocol || len(e.state.Records) > maxRecords {
 		e.Close()
 		return nil, errors.New("invalid engine state")
 	}
@@ -169,9 +176,14 @@ func (e *Engine) save() error {
 	if err != nil {
 		return err
 	}
-	if len(data) > 16<<20 {
+	if len(data) > maxStateBytes {
 		return errors.New("engine state full")
 	}
+	return e.write("state.json", data)
+}
+
+// write replaces a file in the state directory.
+func (e *Engine) write(file string, data []byte) error {
 	name := fmt.Sprintf(".state-%d.tmp", time.Now().UnixNano())
 	f, err := e.root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
@@ -188,7 +200,7 @@ func (e *Engine) save() error {
 	if closeErr != nil {
 		return closeErr
 	}
-	if err := e.root.Rename(name, "state.json"); err != nil {
+	if err := e.root.Rename(name, file); err != nil {
 		return err
 	}
 	return syncDir(e.root)

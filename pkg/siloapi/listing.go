@@ -97,11 +97,11 @@ func (c *Client) ListedInventory(ctx context.Context, lib Library, progress func
 	last, done := "", 0
 	refuse := func(id string) { inv.Refusals[id] = "Silo's catalog listing is inconsistent for this item" }
 	q := url.Values{"library_id": {lib.ID}, "include_file_paths": {"true"}, "limit": {"200"}}
-	e = eachPage(ctx, c, "/admin/catalog/items", q, true, func(page []listedItem) error {
+	_, e = eachPage(ctx, c, "/admin/catalog/items", q, true, func(page []listedItem, _ int, _ bool) (bool, error) {
 		for _, row := range page {
 			// Rows come in content ID order, so this also finds repeats.
 			if row.ID <= last {
-				return errors.New("Silo's catalog listing is out of order")
+				return false, errors.New("Silo's catalog listing is out of order")
 			}
 			last = row.ID
 			m := Membership{ItemID: row.ID, Kind: row.Type, Season: -1}
@@ -145,7 +145,7 @@ func (c *Client) ListedInventory(ctx context.Context, lib Library, progress func
 		if progress != nil {
 			progress(done, len(inv.Items))
 		}
-		return nil
+		return false, nil
 	})
 	if e != nil {
 		return inv, e

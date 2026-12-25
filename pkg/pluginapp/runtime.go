@@ -183,6 +183,10 @@ type Server struct {
 	confirmWaits []time.Duration
 	scanned      map[string]bool
 	scanTimer    *time.Timer
+	// looking is set while runNewItems lists libraries.
+	looking bool
+	// lookRetries counts the looks planned since the last one that worked.
+	lookRetries int
 	// keepAlive tells the host the plugin is still working, every
 	// keepAliveEvery while a run lasts; see hostKeepAlive.
 	keepAlive      func(context.Context) error
@@ -719,7 +723,15 @@ func (s *Server) Execute(ctx context.Context, mode string, only map[string][]str
 			}
 		}
 	}
-	read := map[string][]string{}
+	if o, ok := general.provider.(RunObserver); ok {
+		o.BeginRun(only == nil)
+		defer func() {
+			if e := o.EndRun(report.State != "cancelled" && !report.Partial); e != nil {
+				s.log.Warn("cannot save theme links", "error", e)
+			}
+		}()
+	}
+	read, state := map[string][]string{}, map[string]listed{}
 	// unwritable marks a run that skipped a library Silo cannot write to.
 	// The fix is a setting outside Silo, so the run does not count as the
 	// day's full run and the next hourly check tries again.
@@ -756,6 +768,8 @@ func (s *Server) Execute(ctx context.Context, mode string, only map[string][]str
 		progress := func(done, total int) {
 			s.setProgress("%s: reading %s, %d of %d items", taskName(mode), lib.Name, done, total)
 		}
+		// Removals reported from here on may be missing from what is read.
+		before, _ := readSchedule(cfg.StateDir)
 		var inv siloapi.Inventory
 		var err error
 		if only != nil {
@@ -768,7 +782,7 @@ func (s *Server) Execute(ctx context.Context, mode string, only map[string][]str
 			return
 		}
 		row, problem := len(report.Rows), len(report.Errors)
-		listed := len(inv.Listed) > 0
+		partly := len(inv.Listed) > 0 // items may be read later, one by one
 		if err == nil {
 			if !r.preview {
 				for _, src := range sources {
@@ -788,7 +802,7 @@ func (s *Server) Execute(ctx context.Context, mode string, only map[string][]str
 		if err != nil {
 			s.log.Warn("library read failed", "library", lib.Name, "error", err)
 			checked := "none of its items were checked"
-			if listed {
+			if partly {
 				checked = "the rest of its items were not checked"
 				unfinished = unfinished || errors.Is(err, siloapi.ErrSiloDown)
 				reportUnread(&report, inv, row, problem)
@@ -799,6 +813,11 @@ func (s *Server) Execute(ctx context.Context, mode string, only map[string][]str
 			continue
 		}
 		reportUnread(&report, inv, row, problem)
+		var unread []string
+		for _, u := range inv.Unread {
+			unread = append(unread, u.ID)
+		}
+		state[lib.ID] = listed{Unread: unread, Removals: before.Removals[lib.ID]}
 		ids := make([]string, 0, len(inv.Items))
 		for _, item := range inv.Items {
 			ids = append(ids, item.ID)
@@ -808,8 +827,8 @@ func (s *Server) Execute(ctx context.Context, mode string, only map[string][]str
 	if unwritable {
 		report.Errors = append(report.Errors, "Silo's Docker Compose file mounts media read-only; remove :ro from the media volume and recreate the container.")
 	}
-	if anime != nil {
-		if sr, ok := anime.provider.(StatusReporter); ok {
+	for _, src := range sources {
+		if sr, ok := src.provider.(StatusReporter); ok {
 			for _, text := range sr.Status() {
 				report.notice(text)
 			}
@@ -823,7 +842,7 @@ func (s *Server) Execute(ctx context.Context, mode string, only map[string][]str
 		for _, lib := range selected {
 			libIDs = append(libIDs, lib.ID)
 		}
-		if e := recordRun(settings, only == nil, read, libIDs); e != nil {
+		if e := recordRun(settings, only == nil, read, state, libIDs); e != nil {
 			report.Errors = append(report.Errors, "cannot save the run schedule: "+e.Error())
 		}
 	}
@@ -1062,6 +1081,17 @@ func (s *Server) processTarget(r *run, src *source, inv siloapi.Inventory, item 
 			return
 		}
 	}
+	if u, ok := src.provider.(LookupUser); ok && u.UsesLookup(target) {
+		if reasons := userAudio(store, dests); reasons != nil {
+			// No answer could lead to a download, so do not ask.
+			for i, dest := range dests {
+				out := row
+				out.Destination, out.Action, out.Reason = dest.ServerPath, "preserved", reasons[i]
+				report.add(out)
+			}
+			return
+		}
+	}
 	candidates, err := r.selectThemes(ctx, src, target)
 	if err != nil {
 		var review *provider.ReviewRequired
@@ -1097,8 +1127,10 @@ func (s *Server) processTarget(r *run, src *source, inv siloapi.Inventory, item 
 		report.add(row)
 		return
 	}
+	confirmed := make([]bool, len(candidates))
 	for _, dest := range dests {
-		for _, candidate := range candidates {
+		for i := 0; i < len(candidates); i++ {
+			candidate := candidates[i]
 			out := row
 			out.Destination = dest.ServerPath
 			out.Source = candidate.Provenance
@@ -1183,6 +1215,23 @@ func (s *Server) processTarget(r *run, src *source, inv siloapi.Inventory, item 
 				out.Reason = "waiting for Silo to list the previous theme in this folder"
 				report.add(out)
 				continue
+			}
+			if c, ok := src.provider.(Confirmer); ok && !confirmed[i] {
+				current, err := c.Confirm(ctx, target, candidate)
+				if err != nil {
+					out.Action = "source_unavailable"
+					out.Reason = err.Error()
+					report.add(out)
+					continue
+				}
+				confirmed[i] = true
+				if current.ID != candidate.ID {
+					// The link was replaced since it was saved. Check the new
+					// one against this folder from the start.
+					candidates[i] = current
+					i--
+					continue
+				}
 			}
 			s.setProgress("%s: downloading %s", taskName(r.mode), item.Title)
 			staged, err := src.provider.Fetch(ctx, candidate)
@@ -1345,6 +1394,10 @@ func (s *Server) maintain(r *run, src *source, library string) {
 				recordRevalidationFailure(report, store, rec, e)
 			}
 		}
+	}
+	if e := store.SaveStamps(); e != nil {
+		// The themes are fine; the next run only reads them in full again.
+		s.log.Warn("cannot save which themes were checked", "error", e)
 	}
 	s.checkDiscovery(r, src, library)
 }

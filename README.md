@@ -52,6 +52,17 @@ Only the API key is required. The settings form groups the rest:
 
 Theme Songs reads Silo's catalog as **Profile ID**, or the API key owner's primary profile. Silo hides titles from a profile that has a content rating limit, an advisory age limit or excluded tags, and those titles get no themes. Each run's report on the Theme Songs page names the limits when the profile has any.
 
+### ThemerrDB lookups
+
+Every run checks every item, but it asks ThemerrDB only about what may have changed. The links it finds are saved in the state directory.
+
+- A saved link is looked up again about once a week, or on every daily run with **Re-download themes that don't match these settings** on. Before a theme is downloaded, a link saved more than six hours ago is always looked up again.
+- When a run has about 40 or more movies, or series, without a saved link, it reads ThemerrDB's list of every movie or series it has. Items that are not on the list have no theme. The daily run and **Download now** read the list again once it is six hours old, so with only the daily run that is once a day. A run for new items uses a list up to 22 hours old; a theme it misses because of that is found by the next daily run. Without a usable list, items are looked up one by one.
+- An item whose folders already hold theme audio you added is not looked up. It is reported as `preserved`, also when ThemerrDB has no theme for it.
+- When ThemerrDB does not answer, the run asks again after 15 seconds, then after pauses that double up to 15 minutes. It waits for these pauses for less than four minutes in all, then goes on with the saved links and asks again only when a pause has passed during other work, such as downloads. Nothing is downloaded from a link that could not be looked up again. The Theme Songs page says when lookups were missed. The next daily run or **Download now** tries those items again.
+
+Links from `url_overrides` and `direct_template` always apply at once.
+
 ### Theme volume
 
 Sources release themes at very different volumes: an anime opening can be 10 dB or more louder than an old film score. **Theme volume** measures each download's loudness (EBU R128, in LUFS) and applies one fixed gain, so every theme plays at about the same level. The music's own dynamics stay intact. A theme that can't reach the level without its peaks going above −1 dBTP is raised only as far as it can go, so it stays a little quieter instead of being compressed or clipped.
@@ -104,6 +115,10 @@ animap publishes a release about once a week. Every `mapping_update_hours` (24 b
 Use separate movie or series folders, with `Season NN` or `Specials` folders inside series. Anime season themes go into those season folders. Media files may be symlinks, but the plugin never writes to a media folder that holds any other symlink. When it finds one, it reads the item's files from Silo again, since tools such as Shoko's VFS add episode symlinks during a long run. If Silo still does not list the symlink, the item is deferred and the next run checks it again.
 
 A folder that holds a video Silo does not list for the item is left alone, since the plugin cannot tell what the video is. Files and folders Silo never scans do not count: hidden ones, whose names start with a dot, such as the `._` files macOS writes to network shares, the `@eaDir`, `#recycle`, `@Recycle`, `$RECYCLE.BIN` and `__MACOSX` folders, and anything Silo's `.nomedia`, `.ignore` and `.siloignore` files exclude. Only the containers Silo catalogs count as video, so DVD VOBs, disc images, RealMedia, `.strm` files and the clips in a Blu-ray `BDMV/STREAM` folder are not unknown videos. An item whose own folder Silo's ignore files exclude gets no themes, since Silo would never find them.
+
+### How themes are checked
+
+Every run checks that the themes it downloaded are still there and unchanged. It reads a theme in full when its size, inode or timestamps changed since the last full read, and otherwise about once a month (every 23 to 30 days). An edited, replaced or deleted theme is therefore noticed by the next run, while damage that leaves no trace in the file's metadata, such as a failing disk, can take a month to show up. So can an edit on a file system that does not record when a file last changed, such as FAT, if it keeps the theme's size and modification time. A theme is always read in full before the plugin removes or replaces it.
 
 ### How the plugin reads a library
 
