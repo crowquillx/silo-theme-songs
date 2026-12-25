@@ -134,6 +134,27 @@ func TestToolThatCannotRunIsForgotten(t *testing.T) {
 	}
 }
 
+func TestToolThatCrashesIsForgotten(t *testing.T) {
+	path, starts := countedTool(t, "ffprobe", "[ \"$1\" = -version ] || kill -SEGV $$\necho 'ffprobe version 7.1'")
+	d := &Downloader{Tools: ToolPaths{FFprobe: path}}
+	for want := 1; want <= 3; want += 2 {
+		if _, err := d.Preflight(context.Background(), Source{Format: "mp3"}); err != nil || starts() != want {
+			t.Fatalf("starts=%d err=%v, want %d", starts(), err, want)
+		}
+		if _, err := d.probe(context.Background(), "/nonexistent/theme.mp3", "mp3"); !IsCode(err, InvalidAudio) {
+			t.Fatalf("probe that crashes: %v", err)
+		}
+	}
+}
+
+// Nix's FFmpeg 9.0.2 prints 4098 bytes.
+func TestToolCheckAcceptsLongBuildOptions(t *testing.T) {
+	path := script(t, t.TempDir(), "ffmpeg", "echo 'ffmpeg version 9.0.2'\nprintf 'configuration: %08000d' 0")
+	if version, err := checkTool(context.Background(), path, "ffmpeg", "-version"); err != nil || version != "9.0.2" {
+		t.Fatalf("version=%q err=%v", version, err)
+	}
+}
+
 func TestToolThatCannotStartIsForgotten(t *testing.T) {
 	path, starts := countedTool(t, "ffprobe", "echo 'ffprobe version 7.1'")
 	d := &Downloader{Tools: ToolPaths{FFprobe: path}}

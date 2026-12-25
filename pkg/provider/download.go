@@ -281,7 +281,8 @@ func toolVersion(ctx context.Context, resolved, name, arg string) (string, error
 	cmd := exec.Command(resolved, arg)
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=/nonexistent"}
 	var output limitedBuffer
-	output.max = 4096
+	// FFmpeg lists its build options, which take over 4 KiB in some builds.
+	output.max = 16 << 10
 	cmd.Stdout = &output
 	cmd.Stderr = &limitedBuffer{max: 1024}
 	err := runBounded(timeout, cmd, "", 0)
@@ -675,9 +676,11 @@ const (
 	maxCut      = -40.0
 )
 
-// loudnormMargin is more than ebur128 and loudnorm differ by, in dB. The
-// largest difference seen is 0.19, partly from ebur128's single decimal.
-const loudnormMargin = 0.3
+// loudnormMargin is more than ebur128 and loudnorm differ by for an MP3, in dB.
+// They stay within 0.2 at common sample rates, partly from ebur128's single
+// decimal, but reach 0.52 at 8 kHz. Sources with 2.1, 6.1 or 7.1 channels differ
+// by up to 1.9, but MP3 has at most two channels and only it needs the margin.
+const loudnormMargin = 0.6
 
 // loudnessGain measures a validated local file (EBU R128) and returns the gain
 // that brings it to d.Loudness. FFmpeg's ebur128 filter does this several times
@@ -882,6 +885,11 @@ func runBounded(ctx context.Context, cmd *exec.Cmd, dir string, maxSize int64, a
 					if code := exitError.ExitCode(); !accepted && (code == 126 || code == 127) {
 						forgetTool(cmd.Path)
 						return &Error{MissingTool, "process start"}
+					}
+					// A crash can be the tool's fault or the file's, so only
+					// check the tool again.
+					if status, ok := exitError.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+						forgetTool(cmd.Path)
 					}
 				}
 				if !accepted {
