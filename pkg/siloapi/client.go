@@ -409,7 +409,17 @@ func pagesUntil[T any](ctx context.Context, c *Client, path string, q url.Values
 	return nil, false, errors.New("Silo pagination limit exceeded")
 }
 func (c *Client) Libraries(ctx context.Context) ([]Library, error) {
-	return pages[Library](ctx, c, "/libraries", nil, false)
+	libs, e := pages[Library](ctx, c, "/libraries", nil, false)
+	for _, l := range libs {
+		for i, p := range l.Paths {
+			// Older Silo versions saved library paths as typed, such as
+			// with a trailing slash.
+			if filepath.IsAbs(p) {
+				l.Paths[i] = filepath.Clean(p)
+			}
+		}
+	}
+	return libs, e
 }
 
 // ErrScanUnavailable means this Silo cannot take scan requests through the
