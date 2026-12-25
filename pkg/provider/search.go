@@ -93,6 +93,9 @@ func (d *Downloader) Search(ctx context.Context, o SearchOptions) (_ []ReviewCan
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+		if IsCode(e, MissingTool) {
+			return nil, e
+		}
 		output, _ := stderr.snapshot()
 		return nil, extractorError(output)
 	}

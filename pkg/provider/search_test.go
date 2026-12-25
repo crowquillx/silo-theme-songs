@@ -48,3 +48,12 @@ printf '%s' '{"entries":[{"id":"aaaaaaaaaaa","title":"進撃の巨人 OP","durat
 		}
 	}
 }
+
+func TestSearchReportsToolThatCannotRun(t *testing.T) {
+	yt := script(t, t.TempDir(), "yt-dlp", `if [ "$1" = '--version' ]; then echo '2026.09.01'; exit 0; fi
+exit 127`)
+	d := &Downloader{youtube: newYouTubeLimiter(0), Tools: ToolPaths{YTDLP: yt}}
+	if _, err := d.Search(context.Background(), SearchOptions{Title: "Example Show"}); !IsCode(err, MissingTool) {
+		t.Fatalf("search with a broken yt-dlp: %v", err)
+	}
+}
