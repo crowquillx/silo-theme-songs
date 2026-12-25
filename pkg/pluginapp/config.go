@@ -404,10 +404,10 @@ type Planner interface {
 }
 
 // RunObserver is implemented by the ThemerrDB provider, which limits its
-// lookups per run. full marks a run over every selected item; complete marks
-// one that was not cut short.
+// lookups per run. full marks a run over every selected item, fresh one that
+// someone started from the page, and complete one that was not cut short.
 type RunObserver interface {
-	BeginRun(full bool)
+	BeginRun(full, fresh bool)
 	EndRun(complete bool) error
 }
 

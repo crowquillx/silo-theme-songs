@@ -43,7 +43,7 @@ func TestSavedLookupsKeepRetryAfter(t *testing.T) {
 	}))
 	defer limited.Close()
 	db := &ThemerrDB{BaseURL: limited.URL, StateDir: t.TempDir()}
-	db.BeginRun(true)
+	db.BeginRun(true, false)
 	for _, id := range []string{"1", "2", "3", "4", "5"} {
 		if _, err := db.Lookup(context.Background(), Movie, id); !IsCode(err, Transient) {
 			t.Fatalf("lookup %s: %v", id, err)

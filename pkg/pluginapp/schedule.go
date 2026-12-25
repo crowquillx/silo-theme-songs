@@ -65,6 +65,8 @@ type listed struct {
 	// the schedule has counted more since, known items may be gone without
 	// being in Gone, and the next listing is of the whole library.
 	Removals int `json:"removals,omitempty"`
+	// Short counts the listings since the last one of the whole library.
+	Short int `json:"short,omitempty"`
 }
 
 // scheduleMu guards each change of the schedule file, from reading the old
@@ -196,7 +198,7 @@ func recordListing(cfg Config, found map[string]listed) error {
 	}
 	changed := false
 	for id, l := range found {
-		if old, ok := saved.Listed[id]; ok && slices.Equal(old.Unread, l.Unread) && slices.Equal(old.Gone, l.Gone) && old.Removals == l.Removals {
+		if old, ok := saved.Listed[id]; ok && slices.Equal(old.Unread, l.Unread) && slices.Equal(old.Gone, l.Gone) && old.Removals == l.Removals && old.Short == l.Short {
 			continue
 		}
 		if saved.Listed == nil {
@@ -275,7 +277,7 @@ func (s *Server) automate(ctx context.Context, cfg Config) {
 		}
 		if err != nil || saved.Settings != cfg.fingerprint() || time.Since(saved.LastFullRun) >= fullRunInterval {
 			s.log.Info("starting automatic run")
-			s.start("sync", nil)
+			s.start("sync", nil, false)
 		}
 	}
 }
@@ -376,11 +378,13 @@ func (s *Server) lookLocked(wait time.Duration) {
 	s.scanTimer = time.AfterFunc(wait, func() { s.runNewItems(ctx) })
 }
 
-// maxLookRetries bounds the looks after failed ones that no scan asked for.
-const maxLookRetries = 3
+// lookRetryWaits are the waits, in scanDelays, before looks that no scan asked
+// for, after failed ones. They end within 30 minutes of the scan, since Silo
+// stops a plugin that is idle for that long.
+var lookRetryWaits = [...]time.Duration{5, 10, 10}
 
 // lookAgain keeps libraries that could not be listed for a later look: with
-// the one a newer scan already planned, or after 10 minutes, then 20 and 40.
+// the one a newer scan already planned, or after 5 minutes, then 10 and 10.
 // After that they wait for the next scan, or the daily full run.
 func (s *Server) lookAgain(ctx context.Context, libraries map[string]bool) {
 	s.mu.Lock()
@@ -397,8 +401,8 @@ func (s *Server) lookAgain(ctx context.Context, libraries map[string]bool) {
 	}
 	if s.scanTimer != nil && s.scanTimer.Stop() {
 		s.lookLocked(s.scanDelay)
-	} else if s.lookRetries < maxLookRetries {
-		s.lookLocked(10 * s.scanDelay << s.lookRetries)
+	} else if s.lookRetries < len(lookRetryWaits) {
+		s.lookLocked(lookRetryWaits[s.lookRetries] * s.scanDelay)
 		s.lookRetries++
 	}
 }
@@ -433,7 +437,7 @@ func (s *Server) runNewItems(ctx context.Context) {
 	}
 	saved, err := readSchedule(cfg.StateDir)
 	if err != nil || saved.LastFullRun.IsZero() || saved.Settings != cfg.fingerprint() {
-		s.start("sync", nil)
+		s.start("sync", nil, false)
 		return
 	}
 	libs, err := api.Libraries(ctx)
@@ -464,9 +468,13 @@ func (s *Server) runNewItems(ctx context.Context) {
 	}
 	if len(only) > 0 {
 		s.log.Info("starting a run for new items", "libraries", len(only))
-		s.start("sync", only)
+		s.start("sync", only, false)
 	}
 }
+
+// maxShortListings is how many listings in a row may stop early. An item they
+// all miss is then found without waiting for the daily full run.
+const maxShortListings = 10
 
 // listNew lists the items of a library that no run has read. It reads the
 // last added first and stops as soon as it has accounted for every item, so
@@ -476,7 +484,11 @@ func (s *Server) runNewItems(ctx context.Context) {
 //   - it saw every item an earlier listing left unread, which may be old.
 //     Without this, a removed item could make up for one in the total;
 //   - no scan reported missing files since the last listing. An item whose
-//     files return keeps its old date, and a removed item would hide it too;
+//     files return keeps its old date, and a removed item would hide it too.
+//     Some items leave without being counted as missing: a renamed file that
+//     Silo takes for another title, a deleted file it scanned on its own, and
+//     items an administrator merges, splits or deletes;
+//   - fewer than maxShortListings stopped early in a row, for those cases;
 //   - the page ends with a known item, so newer items do not continue on the
 //     next page.
 //
@@ -485,7 +497,7 @@ func (s *Server) runNewItems(ctx context.Context) {
 func listNew(ctx context.Context, api *siloapi.Client, lib siloapi.Library, saved schedule) (listed, error) {
 	known := idSet(saved.Known[lib.ID])
 	last, ok := saved.Listed[lib.ID]
-	ok = ok && last.Removals == saved.Removals[lib.ID]
+	ok = ok && last.Removals == saved.Removals[lib.ID] && last.Short < maxShortListings
 	unread, gone := idSet(last.Unread), idSet(last.Gone)
 	var ids []string
 	var all bool
@@ -509,6 +521,9 @@ func listNew(ctx context.Context, api *siloapi.Client, lib siloapi.Library, save
 		return listed{}, err
 	}
 	now := listed{Removals: saved.Removals[lib.ID]}
+	if !all {
+		now.Short = last.Short + 1
+	}
 	seen := map[string]bool{}
 	for _, id := range ids {
 		if !known[id] && !seen[id] {

@@ -465,7 +465,7 @@ func (s *Server) Run(ctx context.Context, req *pluginv1.RunScheduledTaskRequest)
 	if mode == "" {
 		return nil, errors.New("unknown theme task")
 	}
-	j := s.start(mode, nil)
+	j := s.start(mode, nil, false)
 	// Answer shortly before the RPC deadline; the run itself continues.
 	var budget <-chan time.Time
 	if deadline, ok := ctx.Deadline(); ok {
@@ -502,8 +502,9 @@ func (s *Server) Run(ctx context.Context, req *pluginv1.RunScheduledTaskRequest)
 // start runs a task detached from the caller. Silo gives each Run call a
 // 10-second control deadline, far shorter than a library read or download.
 // A run already in progress for the same work is reused. only limits a run
-// to listed items per library; nil reads every selected library.
-func (s *Server) start(mode string, only map[string][]string) *job {
+// to listed items per library; nil reads every selected library. fresh marks
+// a run someone started from the page.
+func (s *Server) start(mode string, only map[string][]string, fresh bool) *job {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// With dry run on, Download does what Preview does, so both share a run.
@@ -524,7 +525,7 @@ func (s *Server) start(mode string, only map[string][]string) *job {
 	go s.keepRunning(j.done)
 	go func() {
 		defer cancel()
-		j.report = s.Execute(ctx, mode, only)
+		j.report = s.execute(ctx, mode, only, fresh)
 		s.forget(j)
 		close(j.done)
 	}()
@@ -621,7 +622,11 @@ const extractionPaused = "YouTube downloads are paused after repeated yt-dlp fai
 
 // Execute runs a task. mode is "sync" or "preview"; only limits the run to
 // listed items per library.
-func (s *Server) Execute(ctx context.Context, mode string, only map[string][]string) (report Report) {
+func (s *Server) Execute(ctx context.Context, mode string, only map[string][]string) Report {
+	return s.execute(ctx, mode, only, false)
+}
+
+func (s *Server) execute(ctx context.Context, mode string, only map[string][]string, fresh bool) (report Report) {
 	s.work.Lock()
 	defer s.work.Unlock()
 	report = Report{State: "complete", Mode: mode, At: time.Now().UTC(), NewItems: only != nil, Rows: []Row{}}
@@ -709,7 +714,7 @@ func (s *Server) Execute(ctx context.Context, mode string, only map[string][]str
 		}
 	}
 	if o, ok := general.provider.(RunObserver); ok {
-		o.BeginRun(only == nil)
+		o.BeginRun(only == nil, fresh)
 		defer func() {
 			if e := o.EndRun(report.State != "cancelled" && !report.Partial); e != nil {
 				s.log.Warn("cannot save theme links", "error", e)
@@ -1326,10 +1331,20 @@ func rereadItem(r *run, inv siloapi.Inventory, item siloapi.Item, season *siloap
 	return inv, nil, errors.New("season moved or was removed")
 }
 
+// stampSaveEvery is how often maintain saves what it has read so far.
+var stampSaveEvery = 5 * time.Minute
+
 // maintain rechecks a library's published themes: their files, their
 // destinations, and whether Silo lists them yet.
 func (s *Server) maintain(r *run, src *source, library string) {
 	store, report := src.engine, r.report
+	saveStamps := func() {
+		if e := store.SaveStamps(); e != nil {
+			// The themes are fine; the next run only reads them in full again.
+			s.log.Warn("cannot save which themes were checked", "error", e)
+		}
+	}
+	saved := time.Now()
 	checked := map[string]bool{}
 	for _, rec := range store.Records() {
 		if rec.LibraryID != library || rec.Status == engine.Failed {
@@ -1339,6 +1354,12 @@ func (s *Server) maintain(r *run, src *source, library string) {
 			checked[rec.LocalPath] = true
 			if _, e := store.Check(r.ctx, rec.Destination); e != nil {
 				report.Errors = append(report.Errors, e.Error())
+			}
+			// Reading many themes in full can take hours, and the plugin may
+			// be stopped meanwhile.
+			if time.Since(saved) >= stampSaveEvery {
+				saveStamps()
+				saved = time.Now()
 			}
 		}
 		switch {
@@ -1355,10 +1376,7 @@ func (s *Server) maintain(r *run, src *source, library string) {
 			}
 		}
 	}
-	if e := store.SaveStamps(); e != nil {
-		// The themes are fine; the next run only reads them in full again.
-		s.log.Warn("cannot save which themes were checked", "error", e)
-	}
+	saveStamps()
 	s.checkDiscovery(r, src, library)
 }
 

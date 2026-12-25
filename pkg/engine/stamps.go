@@ -126,7 +126,7 @@ func loadStamps(root *os.Root) map[string]stamp {
 }
 
 // SaveStamps saves what the checks since the last save learned. Runs call it
-// once after checking a library, not once per theme.
+// after checking a library and every few minutes meanwhile, not once per theme.
 func (e *Engine) SaveStamps() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()

@@ -68,7 +68,7 @@ func New(c pluginapp.Config) (pluginapp.Provider, error) {
 }
 
 // BeginRun and EndRun bound the state the ThemerrDB client keeps for a run.
-func (a *App) BeginRun(full bool)         { a.resolver.DB.BeginRun(full) }
+func (a *App) BeginRun(full, fresh bool)  { a.resolver.DB.BeginRun(full, fresh) }
 func (a *App) EndRun(complete bool) error { return a.resolver.DB.EndRun(complete) }
 
 // Status reports a run in which ThemerrDB did not answer.

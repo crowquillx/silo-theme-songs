@@ -337,11 +337,14 @@ type lookupProvider struct {
 	confirmErr error
 	confirms   int
 	runs       []bool
+	fresh      []bool
 	ended      []bool
 }
 
 func (p *lookupProvider) UsesLookup(t Target) bool { return t.Item.Title != "No lookup" }
-func (p *lookupProvider) BeginRun(full bool)       { p.runs = append(p.runs, full) }
+func (p *lookupProvider) BeginRun(full, fresh bool) {
+	p.runs, p.fresh = append(p.runs, full), append(p.fresh, fresh)
+}
 func (p *lookupProvider) EndRun(complete bool) error {
 	p.ended = append(p.ended, complete)
 	return nil

@@ -143,7 +143,7 @@ func (s *Server) Handle(ctx context.Context, req *pluginv1.HandleHTTPRequest) (*
 		configured := s.general != nil
 		s.mu.RUnlock()
 		if configured {
-			s.start(mode, nil)
+			s.start(mode, nil, true)
 		}
 		return redirect(pageURL(theme, "")), nil
 	case req.GetMethod() == "POST" && req.GetPath() == "/libraries":

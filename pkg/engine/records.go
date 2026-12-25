@@ -114,7 +114,8 @@ func (e *Engine) MarkStale(dest destinations.Destination) error {
 
 // Check verifies all managed files for an owner. Every run uses it, including
 // runs that download nothing, so it does not read a theme again while its
-// metadata is unchanged. Call SaveStamps after the last check.
+// metadata is unchanged. Call SaveStamps after the last check, and
+// now and then before it.
 func (e *Engine) Check(ctx context.Context, dest destinations.Destination) ([]Record, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
