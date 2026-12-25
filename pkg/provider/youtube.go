@@ -123,8 +123,12 @@ func extractorError(output []byte) error {
 		return &Error{AuthenticationRequired, "YouTube requires authentication; use an accessible selected source"}
 	case strings.Contains(text, "no supported javascript runtime"), strings.Contains(text, "challenge solving failed"), strings.Contains(text, "challenge solver"), strings.Contains(text, "yt-dlp-ejs"):
 		return &Error{MissingTool, "update yt-dlp with its EJS package and configure a supported js_runtime"}
-	case mentionsAny(text, unavailableReasons):
-		return &Error{UnavailableMedia, "YouTube video is unavailable"}
+	case mentionsAny(text, goneReasons), mentionsAny(text, restrictedReasons):
+		err := &Error{UnavailableMedia, "YouTube video is unavailable"}
+		if reportsGone(text) {
+			return &GoneError{err}
+		}
+		return err
 	case mentionsAny(text, unavailableWithoutReason):
 		return &Error{UnavailableMedia, unconfirmedUnavailable}
 	case strings.Contains(text, "http error 503"), strings.Contains(text, "http error 502"), strings.Contains(text, "http error 500"), strings.Contains(text, "timed out"), strings.Contains(text, "unable to download"), strings.Contains(text, "temporary failure"):
@@ -145,15 +149,21 @@ const unexplainedFailure = "extractor"
 // early yt-dlp update check without opening the circuit breaker.
 const unconfirmedUnavailable = "YouTube reports the video unavailable"
 
-// unavailableReasons are YouTube's reasons for a video that no client can
-// play: deleted, private, blocked or limited to channel members. yt-dlp prints
-// most of them after "Video unavailable.".
-var unavailableReasons = []string{
+// goneReasons are YouTube's reasons for a video nobody can play any more:
+// deleted, private or from a closed account. yt-dlp prints most of them after
+// "Video unavailable.".
+var goneReasons = []string{
 	"video is no longer available",
 	"private video",
 	"video is private",
 	"has been removed",
 	"account associated with this video has been terminated",
+}
+
+// restrictedReasons are YouTube's reasons for a video that exists but that
+// this server cannot play. Another country, such as with a VPN, or the end of
+// a members' early access changes that.
+var restrictedReasons = []string{
 	"not made this video available in your country",
 	"not available in your country",
 	"not available from your location",
@@ -161,6 +171,22 @@ var unavailableReasons = []string{
 	"members-only",
 	"available to this channel's members",
 	"join this channel to get access",
+}
+
+// GoneError is the failure of a video that YouTube itself says was removed or
+// is private. No other failure is one, not even a video reported unavailable
+// without a reason: those can pass, or be the fault of yt-dlp.
+type GoneError struct{ Err *Error }
+
+func (e *GoneError) Error() string { return e.Err.Error() }
+func (e *GoneError) Unwrap() error { return e.Err }
+
+// reportsGone looks for the reason only in yt-dlp's final error for the video.
+// Its warnings can also say that something "has been removed", such as an
+// option.
+func reportsGone(text string) bool {
+	_, answer, ok := strings.Cut(text, "error: [youtube] ")
+	return ok && mentionsAny(answer, goneReasons) && !mentionsAny(answer, restrictedReasons)
 }
 
 var unavailableWithoutReason = []string{

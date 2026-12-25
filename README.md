@@ -32,7 +32,7 @@ Versions before 0.2.4 use the AnimeThemes JSON:API at `api.animethemes.moe`. It 
 
 Only the API key is required. The settings form groups the rest:
 
-- **Libraries.** **Skip these libraries** leaves libraries out; every other movie and series library is used, including new ones. **Only these libraries** limits runs to a list instead. The Theme Songs page has checkboxes that fill in **Skip these libraries** for you.
+- **Libraries.** **Skip these libraries** leaves libraries out; every other movie and series library is used, including new ones. **Only these libraries** limits runs to a list instead. The Theme Songs page has checkboxes that fill in **Skip these libraries** for you. When Silo is slow to answer, the page shows the last list it read and says how old it is.
 - **Downloads.** **Dry run** lists what would be downloaded without saving files. **Use AnimeThemes for anime** turns anime season themes on or off, with switches for openings, endings, spoiler themes and NSFW themes. **Suggest YouTube matches** searches YouTube when ThemerrDB has no theme and lists candidates on the Theme Songs page; nothing downloads until you save a URL for the item. **Theme volume** and **Re-download themes that don't match these settings** are described below.
 - **Advanced.** Leave these empty unless your setup differs from Silo's Docker image.
 
@@ -57,11 +57,17 @@ Theme Songs reads Silo's catalog as **Profile ID**, or the API key owner's prima
 Every run checks every item, but it asks ThemerrDB only about what may have changed. The links it finds are saved in the state directory.
 
 - A saved link is looked up again about once a week, or on every daily run with **Re-download themes that don't match these settings** on. Before a theme is downloaded, a link saved more than six hours ago is always looked up again.
-- When a run has about 40 or more movies, or series, without a saved link, it reads ThemerrDB's list of every movie or series it has. Items that are not on the list have no theme. The daily run reads the list again once it is six hours old, so with only the daily run that is once a day. **Download now** and **Preview** read it again once it is five minutes old, so they find a theme that was just added. A run for new items uses a list up to 22 hours old; a theme it misses because of that is found by the next daily run. Without a usable list, items are looked up one by one.
+- When a run has about 40 or more movies, or series, without a saved link, it reads ThemerrDB's list of every movie or series it has. Items that are not on the list have no theme. The daily run reads the list again once it is six hours old, so with only the daily run that is once a day. **Download now** and **Preview** read it again once it is five minutes old, so they find a theme that was just added. If a run is already under way, they join it instead; press the button again when it has finished. A run for new items uses a list up to 22 hours old; a theme it misses because of that is found by the next daily run. Without a usable list, items are looked up one by one.
 - An item whose folders already hold theme audio you added is not looked up. It is reported as `preserved`, also when ThemerrDB has no theme for it.
 - When ThemerrDB does not answer, the run asks again after 15 seconds, then after pauses that double up to 15 minutes. It waits for these pauses for less than four minutes in all, then goes on with the saved links and asks again only when a pause has passed during other work, such as downloads. Nothing is downloaded from a link that could not be looked up again. The Theme Songs page says when lookups were missed. The next daily run or **Download now** tries those items again.
 
 Links from `url_overrides` and `direct_template` always apply at once.
+
+### Removed and private videos
+
+When YouTube says that a theme's video was removed or is private, Theme Songs remembers the link. Scheduled runs and runs for new items then skip its download and try it again after 1 day, then 2, 4, 8, 16 and 30 days. Until then the item stays in the report as `download_failed`, with the date of the next try. **Download now** tries every such link at once. **Download Theme Songs** in **Scheduled Tasks** counts as a scheduled run, also when you start it yourself.
+
+ThemerrDB is still asked for a new link on every run, and a replaced link or a new URL override is tried at once. To fix an item yourself, save another URL for it under `url_overrides`. Every other failure is tried again by the next full run, including videos blocked in your country or limited to channel members.
 
 ### Theme volume
 
@@ -119,6 +125,14 @@ A folder that holds a video Silo does not list for the item is left alone, since
 ### How themes are checked
 
 Every run checks that the themes it downloaded are still there and unchanged. It reads a theme in full when its size, inode or timestamps changed since the last full read, and otherwise about once a month (every 23 to 30 days). An edited, replaced or deleted theme is therefore noticed by the next run, while damage that leaves no trace in the file's metadata, such as a failing disk, can take a month to show up. So can an edit on a file system that does not record when a file last changed, such as FAT, if it keeps the theme's size and modification time. A theme is always read in full before the plugin removes or replaces it.
+
+### How the plugin reads a library
+
+Before a full run downloads anything, it reads each item of a library from Silo, which takes three or more requests per item. It remembers the items it found nothing wrong with. On Silo versions whose administrator catalog listing includes file paths (November 2026 and later), scheduled runs then compare those items with that listing, which has 200 movies, series and episodes per request. An item that is unchanged and needs nothing is not read again: its theme is in place, its folder has your own theme, or the source has none. Everything else is still read in full, and an item is always read once more right before a file is saved.
+
+The listing leaves out the folder Silo recorded for each file and rows for files Silo lost. A change that shows only there, or an item Silo suddenly fails to return, goes unnoticed while the item needs nothing. To find those too, each item is read in full at least every 30 days, a few items each day. **Download now** and **Preview** on the Theme Songs page always read every item, as does the first run with changed settings.
+
+Every item is read in every run when Silo has no such listing, refuses it to the API key or fails while listing, and when the profile or the API key's account has a playback quality limit.
 
 ### When Silo is slow to answer
 

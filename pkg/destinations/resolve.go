@@ -131,12 +131,21 @@ func (p Policy) Local(server string) (string, error) {
 // CheckLocal rejects symlinks throughout the entire path, including the allowed
 // root. OpenRoot in the writer then keeps later file operations beneath its FD.
 func CheckLocal(path string) error {
+	return checkLocal(path, map[string]bool{})
+}
+
+// checkLocal skips the paths in real, which were checked before, and adds
+// the ones it checks.
+func checkLocal(path string, real map[string]bool) error {
 	if !cleanAbs(path) {
 		return errors.New("invalid local path")
 	}
 	cur := "/"
 	for _, part := range strings.Split(strings.TrimPrefix(path, "/"), "/") {
 		cur = filepath.Join(cur, part)
+		if real[cur] {
+			continue
+		}
 		st, e := os.Lstat(cur)
 		if e != nil {
 			return fmt.Errorf("unavailable media path: %w", e)
@@ -144,6 +153,7 @@ func CheckLocal(path string) error {
 		if st.Mode()&os.ModeSymlink != 0 {
 			return errors.New("symlink media path requires a direct mount")
 		}
+		real[cur] = true
 	}
 	return nil
 }
@@ -242,7 +252,15 @@ func (e *UnknownSymlinkError) Error() string {
 	return "symlink found beneath media owner: " + e.Rel
 }
 
+// Resolve reads the item's folders afresh, so it is the proof to use just
+// before writing or removing.
 func (p Policy) Resolve(inv siloapi.Inventory, item siloapi.Item, season *siloapi.Season) ([]Destination, error) {
+	return p.Scan(inv, item).Resolve(season)
+}
+
+// Resolve finds the destinations of the item, or of one of its seasons.
+func (s *Scan) Resolve(season *siloapi.Season) ([]Destination, error) {
+	p, inv, item := s.policy, s.inv, s.item
 	if e := p.Validate(); e != nil {
 		return nil, e
 	}
@@ -253,6 +271,9 @@ func (p Policy) Resolve(inv siloapi.Inventory, item siloapi.Item, season *siloap
 		return nil, errors.New(reason)
 	}
 	for _, f := range inv.Unmatched[item.ID] {
+		if s.gone {
+			break
+		}
 		// Silo versions that cataloged hidden files can still list them.
 		if skippedBelow(inv.Library.Paths, f.Path) {
 			continue
@@ -266,6 +287,7 @@ func (p Policy) Resolve(inv siloapi.Inventory, item siloapi.Item, season *siloap
 		}
 		return nil, fmt.Errorf("unclassified file or extra cannot be excluded reliably: %s", filepath.Base(f.Path))
 	}
+	s.gone = true
 	groups := map[string][]siloapi.Membership{}
 	seriesSeasons := map[int]bool{}
 	for _, f := range inv.ItemFiles(item.ID) {
@@ -310,7 +332,7 @@ func (p Policy) Resolve(inv siloapi.Inventory, item siloapi.Item, season *siloap
 		if e != nil {
 			return nil, e
 		}
-		if e = CheckLocal(local); e != nil {
+		if e = s.checkLocal(local); e != nil {
 			return nil, e
 		}
 		known := map[string]siloapi.Membership{}
@@ -370,63 +392,8 @@ func (p Policy) Resolve(inv siloapi.Inventory, item siloapi.Item, season *siloap
 				target = dir
 			}
 		}
-		rules, excluded, e := ownerRules(localLibraryRoot(inv.Library.Paths, root, local), local)
-		if e != nil {
+		if e = s.checkOwner(root, local, known); e != nil {
 			return nil, e
-		}
-		if excluded {
-			return nil, errors.New("media owner is excluded by Silo's ignore files")
-		}
-		folders := map[string][]ignoreRules{local: rules}
-		if e = filepath.WalkDir(local, func(path string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if path != local {
-				if skipped(d.Name(), d.IsDir()) || ignored(folders[filepath.Dir(path)], path, d.IsDir()) {
-					if d.IsDir() {
-						return filepath.SkipDir
-					}
-					return nil
-				}
-				if d.IsDir() {
-					own, skip, err := folderRules(folders[filepath.Dir(path)], path)
-					if err != nil {
-						return err
-					}
-					if skip {
-						return filepath.SkipDir
-					}
-					folders[path] = own
-				}
-			}
-			if d.Type()&os.ModeSymlink != 0 {
-				// Symlinked catalog media is common with debrid and rclone
-				// libraries. Themes are written only beneath theme-music
-				// through a rooted descriptor, so these links are never followed.
-				if _, ok := known[path]; ok {
-					return nil
-				}
-				rel, _ := filepath.Rel(local, path)
-				return &UnknownSymlinkError{Rel: rel}
-			}
-			if d.IsDir() {
-				return nil
-			}
-			if video(path) {
-				if _, ok := known[path]; !ok {
-					return errors.New("unknown video beneath media owner")
-				}
-			}
-			return nil
-		}); e != nil {
-			return nil, e
-		}
-		for path := range known {
-			st, e := os.Stat(path)
-			if e != nil || !st.Mode().IsRegular() {
-				return nil, errors.New("missing or offline catalog file")
-			}
 		}
 		if season != nil {
 			sn = season.Number
@@ -454,7 +421,7 @@ func (p Policy) Resolve(inv siloapi.Inventory, item siloapi.Item, season *siloap
 		if e != nil {
 			return nil, e
 		}
-		if e = CheckLocal(loc); e != nil {
+		if e = s.checkLocal(loc); e != nil {
 			return nil, e
 		}
 		if e = syscall.Access(loc, 2); e != nil {

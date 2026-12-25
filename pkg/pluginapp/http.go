@@ -36,9 +36,11 @@ type pageData struct {
 	Progress   string
 	Libraries  []pageLibrary
 	LibraryErr string
-	Report     Report
-	NewReport  *Report
-	Saved      string
+	// LibraryNote says why Libraries is an older list, and how old.
+	LibraryNote string
+	Report      Report
+	NewReport   *Report
+	Saved       string
 	// Theme is the host theme name to carry in the page's form actions and
 	// Scheme the palette it selects. Both are empty or come from pageSchemes.
 	Theme, Scheme string
@@ -97,7 +99,7 @@ var page = template.Must(template.New("status").Parse(`<!doctype html><html lang
 {{if not .Setup}}<p>Theme Songs runs after Silo scans a library with new items, and on the schedule of Download Theme Songs in <a href="/admin/tasks">Scheduled Tasks</a>, which is every day at 04:37 unless you change it.{{if .DryRun}} <strong>Dry run is on</strong>, so runs only list what they would download; turn it off in Settings to download.{{end}}</p>
 <form method="post" action="run{{if .Theme}}?theme={{.Theme}}{{end}}"><input type="hidden" name="mode" value="sync"><button class="primary" type="submit">{{if .DryRun}}Run dry run now{{else}}Download now{{end}}</button></form>{{if not .DryRun}}<form method="post" action="run{{if .Theme}}?theme={{.Theme}}{{end}}"><input type="hidden" name="mode" value="preview"><button type="submit">Preview</button></form>{{end}}{{end}}
 {{if .Progress}}<p><strong>Running.</strong> {{.Progress}}. Reload for updates.</p>{{end}}
-{{if .Libraries}}<h2>Libraries</h2><form method="post" action="libraries{{if .Theme}}?theme={{.Theme}}{{end}}"><p>Theme Songs uses the checked libraries. New libraries are checked automatically.</p>{{range .Libraries}}<label><input type="checkbox" name="library" value="{{.ID}}"{{if .Selected}} checked{{end}}> {{.Name}} <small>{{.Type}}, ID {{.ID}}{{if not .Enabled}}, disabled{{end}}</small></label>{{end}}<button type="submit">Save libraries</button></form>{{else if .LibraryErr}}<h2>Libraries</h2><p>{{.LibraryErr}}</p>{{end}}
+{{if .Libraries}}<h2>Libraries</h2><form method="post" action="libraries{{if .Theme}}?theme={{.Theme}}{{end}}"><p>Theme Songs uses the checked libraries. New libraries are checked automatically.</p>{{if .LibraryNote}}<div class="box">{{.LibraryNote}}</div>{{end}}{{range .Libraries}}<input type="hidden" name="shown" value="{{.ID}}"><label><input type="checkbox" name="library" value="{{.ID}}"{{if .Selected}} checked{{end}}> {{.Name}} <small>{{.Type}}, ID {{.ID}}{{if not .Enabled}}, disabled{{end}}</small></label>{{end}}<button type="submit">Save libraries</button></form>{{else if .LibraryErr}}<h2>Libraries</h2><p>{{.LibraryErr}}</p>{{end}}
 {{with .Report}}{{if .Mode}}<h2>Last run</h2>
 <p>State: {{.State}}{{if .Partial}}, partial run{{end}}{{if .Mode}} ({{.Mode}}, {{.At.Format "2006-01-02 15:04 MST"}}){{end}}. {{.Downloaded}} themes downloaded.</p>
 {{range .Errors}}<div class="box">{{.}}</div>{{end}}{{range .Notices}}<p>{{.}}</p>{{end}}
@@ -148,7 +150,7 @@ func (s *Server) Handle(ctx context.Context, req *pluginv1.HandleHTTPRequest) (*
 		return redirect(pageURL(theme, "")), nil
 	case req.GetMethod() == "POST" && req.GetPath() == "/libraries":
 		form, _ := url.ParseQuery(string(req.GetBody()))
-		if err := s.saveLibraries(ctx, form["library"]); err != nil {
+		if err := s.saveLibraries(ctx, form["library"], form["shown"]); err != nil {
 			return response(409, "text/plain; charset=utf-8", []byte(err.Error())), nil
 		}
 		return redirect(pageURL(theme, "libraries")), nil
@@ -199,19 +201,19 @@ func (s *Server) renderPage(ctx context.Context, saved, theme string) (*pluginv1
 		data.Saved = "Libraries saved. The next run uses them."
 	}
 	if api != nil {
-		libsCtx, cancel := context.WithTimeout(ctx, interactiveTimeout)
-		defer cancel()
-		libs, err := api.Libraries(libsCtx)
-		if err != nil {
-			data.LibraryErr = "Cannot list libraries: " + err.Error()
-		}
+		libs, at, problem := s.pageLibraries(ctx, api)
 		for _, l := range libs {
 			if siloapi.Eligible(l) {
 				data.Libraries = append(data.Libraries, pageLibrary{ID: l.ID, Name: l.Name, Type: l.Type, Selected: cfg.selected(l), Enabled: l.Enabled})
 			}
 		}
-		if err == nil && len(data.Libraries) == 0 {
+		switch {
+		case len(data.Libraries) == 0 && problem != "":
+			data.LibraryErr = problem
+		case len(data.Libraries) == 0:
 			data.LibraryErr = "Silo has no movie or series libraries yet."
+		case problem != "":
+			data.LibraryNote = problem + " This list is from " + at.Format("2006-01-02 15:04 MST") + " and may be out of date."
 		}
 	}
 	var buf bytes.Buffer
@@ -221,30 +223,140 @@ func (s *Server) renderPage(ctx context.Context, saved, theme string) (*pluginv1
 	return response(200, "text/html; charset=utf-8", buf.Bytes()), nil
 }
 
+// libraryRead is a read of Silo's library list that page requests share. libs
+// and err are set before done is closed.
+type libraryRead struct {
+	done   chan struct{}
+	cancel context.CancelFunc
+	libs   []siloapi.Library
+	err    error
+}
+
+// pageLibraries lists Silo's libraries for the page, which must not wait long
+// for them: it also shows the last run and progress. When Silo is slow, it
+// returns the last list read, if any, with the time of that read and the
+// problem to show. The read goes on for the next page request. Pages share one
+// read, so reloading does not send Silo more requests.
+func (s *Server) pageLibraries(ctx context.Context, api *siloapi.Client) (libs []siloapi.Library, at time.Time, problem string) {
+	const waiting = "Silo has not sent its library list yet. Reload the page to try again."
+	s.mu.Lock()
+	if s.client != api {
+		// The settings changed since the page read them.
+		s.mu.Unlock()
+		return nil, time.Time{}, waiting
+	}
+	read := s.libsRead
+	if read == nil {
+		read = s.readLibrariesLocked()
+	}
+	last, lastAt, wait := s.libs, s.libsAt, s.pageWait
+	s.mu.Unlock()
+	if lastAt.IsZero() {
+		wait = s.firstPageWait
+	}
+	t := time.NewTimer(wait)
+	defer t.Stop()
+	select {
+	case <-read.done:
+	case <-t.C:
+		return last, lastAt, waiting
+	case <-ctx.Done():
+		return last, lastAt, waiting
+	}
+	switch {
+	case errors.Is(read.err, context.Canceled):
+		// New settings ended the read, so the last list may be another
+		// server's.
+		return nil, time.Time{}, waiting
+	case read.err != nil:
+		return last, lastAt, "Cannot list libraries: " + read.err.Error() + "."
+	}
+	return read.libs, time.Now().UTC(), ""
+}
+
+// readLibrariesLocked starts a read of the library list in the background. It
+// ends after interactiveTimeout, or when the settings change or the plugin
+// closes. The caller holds s.mu.
+func (s *Server) readLibrariesLocked() *libraryRead {
+	ctx, cancel := context.WithTimeout(s.jobCtx, interactiveTimeout)
+	read := &libraryRead{done: make(chan struct{}), cancel: cancel}
+	s.libsRead = read
+	api, started := s.client, time.Now().UTC()
+	go func() {
+		defer cancel()
+		read.libs, read.err = api.Libraries(ctx)
+		s.mu.Lock()
+		// dropLibrariesLocked may have ended this read for another server's.
+		if s.libsRead == read {
+			s.libsRead = nil
+			if read.err == nil {
+				s.keepLibrariesLocked(read.libs, started)
+			}
+		}
+		s.mu.Unlock()
+		close(read.done)
+	}()
+	return read
+}
+
+// keepLibrariesLocked keeps a library list for the page, unless the one it has
+// is from a read that started later. The caller holds s.mu.
+func (s *Server) keepLibrariesLocked(libs []siloapi.Library, started time.Time) {
+	if !started.Before(s.libsAt) {
+		s.libs, s.libsAt = libs, started
+	}
+}
+
+// dropLibrariesLocked forgets the library list and ends a read of it, so the
+// page never shows one server's libraries for another. The caller holds s.mu.
+func (s *Server) dropLibrariesLocked() {
+	s.libs, s.libsAt = nil, time.Time{}
+	if s.libsRead != nil {
+		s.libsRead.cancel()
+		s.libsRead = nil
+	}
+}
+
 // saveLibraries stores the checked libraries. It saves the unchecked ones as
 // skipped and clears the only-these list, so libraries added later are used.
-func (s *Server) saveLibraries(ctx context.Context, checked []string) error {
+// shown lists the libraries the submitted page had.
+func (s *Server) saveLibraries(ctx context.Context, checked, shown []string) error {
 	host := sdkruntime.Host()
 	if host == nil {
 		return errors.New("Silo is not connected to the plugin; reload and try again")
 	}
+	return s.applyLibraries(ctx, checked, shown, func(raw map[string]any) error {
+		return host.SetGlobalConfigEntry(ctx, "settings", raw)
+	})
+}
+
+// applyLibraries is saveLibraries with the call that stores the settings. It
+// always reads the library list from Silo.
+func (s *Server) applyLibraries(ctx context.Context, checked, shown []string, store func(raw map[string]any) error) error {
 	s.mu.RLock()
-	api, raw := s.client, maps.Clone(s.raw)
+	api, old, raw := s.client, s.cfg, maps.Clone(s.raw)
 	s.mu.RUnlock()
 	if api == nil {
 		return errors.New("save an API key in the plugin's settings first")
 	}
 	libsCtx, cancelLibs := context.WithTimeout(ctx, interactiveTimeout)
 	defer cancelLibs()
+	started := time.Now().UTC()
 	libs, err := api.Libraries(libsCtx)
 	if err != nil {
 		return err
 	}
 	var skipped []string
 	for _, l := range libs {
-		if siloapi.Eligible(l) && !slices.Contains(checked, l.ID) {
-			skipped = append(skipped, l.ID)
+		if !siloapi.Eligible(l) || slices.Contains(checked, l.ID) {
+			continue
 		}
+		// A library missing from an older list was not unchecked, so it keeps
+		// its setting.
+		if len(shown) > 0 && !slices.Contains(shown, l.ID) && old.selected(l) {
+			continue
+		}
+		skipped = append(skipped, l.ID)
 	}
 	if raw == nil {
 		raw = map[string]any{}
@@ -255,7 +367,7 @@ func (s *Server) saveLibraries(ctx context.Context, checked []string) error {
 	if err != nil {
 		return err
 	}
-	if err := host.SetGlobalConfigEntry(ctx, "settings", raw); err != nil {
+	if err := store(raw); err != nil {
 		return err
 	}
 	// Silo saves the entry without restarting the plugin, so apply it here.
@@ -266,6 +378,11 @@ func (s *Server) saveLibraries(ctx context.Context, checked []string) error {
 	}
 	s.mu.Lock()
 	s.raw = raw
+	// The new settings dropped the list. The one just read is still right
+	// when they are for the same server and account.
+	if s.cfg.siloURL == old.siloURL && s.cfg.APIKey == old.APIKey && s.cfg.ProfileID == old.ProfileID {
+		s.keepLibrariesLocked(libs, started)
+	}
 	s.mu.Unlock()
 	return nil
 }

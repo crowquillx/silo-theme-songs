@@ -38,6 +38,7 @@ func generate(t *testing.T, listing bool, seed uint64, days int) []string {
 		c.Redownload = ptr(chance(30))
 	})
 	event.Provider = w.general
+	w.general.gone, w.anime.gone = map[string]bool{}, map[string]bool{}
 	if err := w.server.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -162,6 +163,14 @@ func generate(t *testing.T, listing bool, seed uint64, days int) []string {
 		func(item *fakeItem) { delete(w.general.answers, item.title) },
 		func(item *fakeItem) {
 			w.general.answers[item.title] = &provider.Error{Code: []provider.Code{provider.Absent, provider.Transient, provider.MissingID}[rng.IntN(3)], Op: "themerrdb"}
+		},
+		func(item *fakeItem) { // the video is gone, or back
+			w.general.gone[item.id] = !w.general.gone[item.id]
+			w.anime.gone[item.id] = w.general.gone[item.id]
+		},
+		func(*fakeItem) { // a new item whose video is gone
+			item := add()
+			w.general.gone[item.id], w.anime.gone[item.id] = true, true
 		},
 		func(*fakeItem) { w.cfg.Redownload = ptr(!w.cfg.redownload()); configure() },
 		func(*fakeItem) { w.cfg.ThemeLoudness = Loudness(fmt.Sprint(-14 - rng.IntN(3))); configure() },

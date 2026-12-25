@@ -439,6 +439,20 @@ func TestRemovalDuringReadStillCounts(t *testing.T) {
 	stale("listing")
 }
 
+// Silo stops a plugin after 30 idle minutes. A look at a Silo that hangs takes
+// about a minute.
+func TestListingRetriesFitBeforeSiloStopsThePlugin(t *testing.T) {
+	const look = time.Minute
+	s := New(nil, nil, nil)
+	total := s.scanDelay + look
+	for _, wait := range lookRetryWaits {
+		total += wait*s.scanDelay + look
+	}
+	if total >= 28*time.Minute {
+		t.Fatalf("the last look ends %v after the scan", total)
+	}
+}
+
 // A listing that keeps failing is not repeated forever. The next scan still
 // asks for it.
 func TestFailedListingRetriesEnd(t *testing.T) {
@@ -454,7 +468,7 @@ func TestFailedListingRetriesEnd(t *testing.T) {
 		defer s.mu.RUnlock()
 		return s.lookRetries == len(lookRetryWaits) && !s.looking
 	})
-	time.Sleep(150 * time.Millisecond) // the last retry waits 10 ms
+	time.Sleep(150 * time.Millisecond) // the last retry waits 8 ms
 	n := silo.apiCalls.Load()
 	time.Sleep(200 * time.Millisecond)
 	if more := silo.apiCalls.Load() - n; more != 0 {

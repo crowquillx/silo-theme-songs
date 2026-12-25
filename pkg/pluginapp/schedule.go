@@ -118,6 +118,11 @@ func writeSchedule(stateDir string, s schedule) error {
 	if len(data) > maxScheduleBytes {
 		return errors.New("run schedule exceeds its size limit")
 	}
+	return writeStateFile(stateDir, scheduleFile, data)
+}
+
+// writeStateFile replaces a file in the state directory.
+func writeStateFile(stateDir, file string, data []byte) error {
 	root, err := os.OpenRoot(stateDir)
 	if err != nil {
 		return err
@@ -127,7 +132,7 @@ func writeSchedule(stateDir string, s schedule) error {
 	if _, err := rand.Read(random[:]); err != nil {
 		return err
 	}
-	name := ".schedule-" + hex.EncodeToString(random[:]) + ".tmp"
+	name := "." + file + "-" + hex.EncodeToString(random[:]) + ".tmp"
 	f, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
 		return err
@@ -143,7 +148,7 @@ func writeSchedule(stateDir string, s schedule) error {
 	if closeErr != nil {
 		return closeErr
 	}
-	return root.Rename(name, scheduleFile)
+	return root.Rename(name, file)
 }
 
 // recordRun saves what a finished download run read. A full run replaces the
@@ -395,12 +400,12 @@ func (s *Server) lookLocked(wait time.Duration) {
 }
 
 // lookRetryWaits are the waits, in scanDelays, before looks that no scan asked
-// for, after failed ones. They end within 30 minutes of the scan, since Silo
-// stops a plugin that is idle for that long.
-var lookRetryWaits = [...]time.Duration{5, 10, 10}
+// for, after failed ones. With a minute for each look, they end within 30
+// minutes of the scan, since Silo stops a plugin that is idle for that long.
+var lookRetryWaits = [...]time.Duration{5, 8, 8}
 
 // lookAgain keeps libraries that could not be listed for a later look: with
-// the one a newer scan already planned, or after 5 minutes, then 10 and 10.
+// the one a newer scan already planned, or after 5 minutes, then 8 and 8.
 // After that they wait for the next scan, or the daily full run.
 func (s *Server) lookAgain(ctx context.Context, libraries map[string]bool) {
 	s.mu.Lock()

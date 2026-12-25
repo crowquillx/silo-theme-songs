@@ -225,6 +225,24 @@ func (f *fakeSilo) addSeries(id, title, tvdb string) *fakeItem {
 	return item
 }
 
+// addSeason adds root/<title>/Season NN/e1.mkv to a series.
+func (f *fakeSilo) addSeason(item *fakeItem, season int) string {
+	f.t.Helper()
+	dir := filepath.Join(item.dir, fmt.Sprintf("Season %02d", season))
+	video := filepath.Join(dir, "e1.mkv")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		f.t.Fatal(err)
+	}
+	if err := os.WriteFile(video, []byte("video"), 0644); err != nil {
+		f.t.Fatal(err)
+	}
+	f.mu.Lock()
+	item.videos = append(item.videos, fakeVideo{id: fmt.Sprintf("%s-s%de1", item.id, season), path: video, season: season, episode: 1})
+	f.owners[fmt.Sprintf("%s:s%d", item.id, season)] = dir
+	f.mu.Unlock()
+	return dir
+}
+
 func (f *fakeSilo) scanned() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -447,9 +465,16 @@ type fakeProvider struct {
 	candidates []Candidate
 	// claims lists the series the provider claims, for AnimeThemes fakes.
 	claims map[string]bool
+	// onSelect and onFetch, if set, run before a target's candidates are
+	// chosen and before a download.
+	onSelect func(Target)
+	onFetch  func()
 }
 
 func (f *fakeProvider) Select(_ context.Context, t Target) ([]Candidate, error) {
+	if f.onSelect != nil {
+		f.onSelect(t)
+	}
 	if f.selectErr != nil {
 		return nil, f.selectErr
 	}
@@ -464,6 +489,9 @@ func (f *fakeProvider) Select(_ context.Context, t Target) ([]Candidate, error) 
 
 func (f *fakeProvider) Fetch(context.Context, Candidate) (*provider.StagedAudio, error) {
 	f.calls.Add(1)
+	if f.onFetch != nil {
+		f.onFetch()
+	}
 	if f.fetchErr != nil {
 		return nil, f.fetchErr
 	}

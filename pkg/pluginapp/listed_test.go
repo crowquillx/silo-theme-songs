@@ -23,8 +23,17 @@ import (
 type titledProvider struct {
 	fakeProvider
 	answers map[string]error
-	mu      sync.Mutex
-	asked   []string
+	// gone lists the item IDs whose video YouTube no longer has.
+	gone  map[string]bool
+	mu    sync.Mutex
+	asked []string
+}
+
+func (p *titledProvider) Fetch(ctx context.Context, c Candidate) (*provider.StagedAudio, error) {
+	if p.gone[strings.TrimPrefix(c.ID, "fixture-")] {
+		return nil, &provider.GoneError{Err: &provider.Error{Code: provider.UnavailableMedia, Op: "removed"}}
+	}
+	return p.fakeProvider.Fetch(ctx, c)
 }
 
 func (p *titledProvider) Select(ctx context.Context, t Target) ([]Candidate, error) {
@@ -41,7 +50,11 @@ func (p *titledProvider) Select(ctx context.Context, t Target) ([]Candidate, err
 	if err := p.answers[t.Item.Title]; err != nil {
 		return nil, err
 	}
-	return p.fakeProvider.Select(ctx, t)
+	c, err := p.fakeProvider.Select(ctx, t)
+	for i := range c {
+		c[i].URL = "https://example.invalid/" + c[i].ID
+	}
+	return c, err
 }
 
 func (f *fakeSilo) write(paths ...string) {
@@ -230,6 +243,11 @@ func (w *world) state(t *testing.T) map[string]any {
 		if path == scheduleFile {
 			delete(v.(map[string]any), "reads")
 			delete(v.(map[string]any), "settings") // depends on the address
+		}
+		if path == deadLinksFile {
+			for _, link := range v.(map[string]any)["links"].(map[string]any) {
+				link.(map[string]any)["tried"] = "TIME"
+			}
 		}
 		state[path] = v
 	}
@@ -543,6 +561,48 @@ func TestListingEndsEarly(t *testing.T) {
 		sameRuns(t, "settled "+settled, got[0], got[1])
 		if n := strings.Count(got[0], "owner directory contains another catalog item"); n < 2 {
 			t.Errorf("settled %q: %d refusals", settled, n)
+		}
+	}
+}
+
+// An item whose link is dead is tried when it is due, as when it is read in
+// every run.
+func TestDeadLinkOfUnchangedItem(t *testing.T) {
+	var got [2][]string
+	for i, listing := range []bool{true, false} {
+		w := settledWorld(t, listing, 3)
+		w.general.gone = map[string]bool{"movie:002": true}
+		for range 3 {
+			out, _ := w.run(t, "sync")
+			got[i] = append(got[i], out)
+		}
+		w.general.gone = nil
+		path := filepath.Join(w.cfg.StateDir, deadLinksFile)
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var saved savedDeadLinks
+		if err := json.Unmarshal(data, &saved); err != nil || len(saved.Links) != 1 {
+			t.Fatal(string(data), err)
+		}
+		for key, link := range saved.Links {
+			link.Tried -= 2 * 24 * 60 * 60
+			saved.Links[key] = link
+		}
+		if data, err = json.Marshal(saved); err == nil {
+			err = os.WriteFile(path, data, 0600)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, _ := w.run(t, "sync")
+		got[i] = append(got[i], out)
+	}
+	for i := range got[0] {
+		sameRuns(t, fmt.Sprint("run ", i+1), got[0][i], got[1][i])
+		if want := map[bool]string{true: "download_failed", false: "downloaded"}[i < 3]; !strings.Contains(got[0][i], `"action": "`+want) {
+			t.Errorf("run %d is not %s", i+1, want)
 		}
 	}
 }

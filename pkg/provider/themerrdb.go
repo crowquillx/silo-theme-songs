@@ -20,6 +20,7 @@ const defaultDBURL = "https://themerr.lizardbyte.dev/ThemerrDB"
 type dbEntry struct {
 	url     string
 	code    Code
+	asked   time.Time
 	expires time.Time
 	used    time.Time
 }
@@ -205,7 +206,8 @@ func (d *ThemerrDB) ask(ctx context.Context, kind Kind, tmdbID string) (string, 
 			}
 			delete(d.cache, oldest)
 		}
-		d.cache[key] = dbEntry{value, code, time.Now().Add(ttl), time.Now()}
+		now := time.Now()
+		d.cache[key] = dbEntry{url: value, code: code, asked: now, expires: now.Add(ttl), used: now}
 		d.mu.Unlock()
 	}
 	if code != "" {
