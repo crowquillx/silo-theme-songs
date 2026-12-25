@@ -1039,9 +1039,9 @@ func (s *Server) processTarget(r *run, src *source, scan *destinations.Scan, inv
 		sn = target.Season.Number
 	}
 	row := Row{Item: item.Title, ItemID: item.ID, Season: sn}
-	current, currentSeason := inv, target.Season // as last read from Silo
+	season := target.Season // as last read from Silo, like scan's inventory
 	resolve := func() ([]destinations.Destination, bool) {
-		dests, err := scan.Resolve(target.Season)
+		dests, err := scan.Resolve(season)
 		var link *destinations.UnknownSymlinkError
 		if errors.As(err, &link) {
 			// Shoko's VFS and similar tools add episode symlinks while a
@@ -1049,11 +1049,12 @@ func (s *Server) processTarget(r *run, src *source, scan *destinations.Scan, inv
 			// once; a symlink Silo still does not list waits for the next
 			// run. Resolve never follows an unknown symlink either way.
 			scan.Reset()
-			if fresh, season, e := rereadItem(r, inv, item, target.Season); e != nil {
+			if fresh, now, e := rereadItem(r, inv, item, target.Season); e != nil {
 				s.log.Warn("cannot read item files again", "item", item.Title, "error", e)
 			} else {
-				current, currentSeason = fresh, season
-				dests, err = r.cfg.Policy.Resolve(fresh, item, season)
+				// The other seasons keep their scan of the first inventory.
+				scan, season = r.cfg.Policy.Scan(fresh, item), now
+				dests, err = scan.Resolve(season)
 			}
 			if errors.As(err, &link) {
 				s.log.Warn("unknown symlink; trying again next run", "item", item.Title, "season", sn, "symlink", link.Rel)
@@ -1216,10 +1217,21 @@ func (s *Server) processTarget(r *run, src *source, scan *destinations.Scan, inv
 				report.add(out)
 				continue
 			}
-			// The scan can be minutes old by now, and confirming the link and
-			// downloading are wasted on a folder that has since got a theme of
-			// its own.
-			if reason := existingAudio(dest, records, os.ReadDir); reason != "" {
+			// Until here the scan only decided that there is nothing to do.
+			// It can be older than a change to the folders, so read them
+			// afresh before confirming a link or downloading.
+			scan.Reset()
+			fresh, ok := resolve()
+			if !ok {
+				return
+			}
+			if !slices.Contains(fresh, dest) {
+				out.Action = "refused"
+				out.Reason = errDestinationChanged.Error()
+				report.add(out)
+				continue
+			}
+			if reason := existingAudio(dest, records, scan.ReadDir); reason != "" {
 				out.Action = "preserved"
 				out.Reason = reason
 				report.add(out)
@@ -1301,7 +1313,8 @@ func (s *Server) processTarget(r *run, src *source, scan *destinations.Scan, inv
 			// After this folder's downloads, so its old themes go only
 			// once their replacements are saved.
 			s.removeMismatched(r, src, scan, item, sn, dest, candidates, profile, func() error {
-				fresh, err := r.cfg.Policy.Resolve(current, item, currentSeason)
+				scan.Reset()
+				fresh, err := scan.Resolve(season)
 				if err == nil && !slices.Contains(fresh, dest) {
 					err = errDestinationChanged
 				}
@@ -1342,7 +1355,6 @@ func (s *Server) removeMismatched(r *run, src *source, scan *destinations.Scan, 
 		if !r.preview {
 			if !proven {
 				if err := prove(); err != nil {
-					scan.Reset()
 					s.log.Warn("removal refused", "item", item.Title, "season", season, "error", err)
 					row.Action, row.Reason = "refused", "cannot remove themes that do not match the settings: "+err.Error()
 					r.report.add(row)

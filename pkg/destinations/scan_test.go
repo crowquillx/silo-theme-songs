@@ -390,3 +390,56 @@ func TestScanRetriesFailedReads(t *testing.T) {
 		t.Fatalf("kept a failed read: %v", e)
 	}
 }
+
+// Refusals are kept too, so an item stays refused until the next scan.
+func TestScanKeepsRefusals(t *testing.T) {
+	p, inv, item := fixture(t)
+	video := filepath.Join(p.AllowedRoots[0], "Show", "new.mkv")
+	if e := os.WriteFile(video, nil, 0644); e != nil {
+		t.Fatal(e)
+	}
+	scan := p.Scan(inv, item)
+	if _, e := scan.Resolve(nil); e != errUnknownVideo {
+		t.Fatal(e)
+	}
+	if e := os.Remove(video); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := scan.Resolve(nil); e != errUnknownVideo {
+		t.Fatalf("read the folders again: %v", e)
+	}
+	scan.Reset()
+	if _, e := scan.Resolve(nil); e != nil {
+		t.Fatal(e)
+	}
+}
+
+// An override can name a file, which is no folder to list.
+func TestOwnerThatIsAFile(t *testing.T) {
+	p, inv, _ := fixture(t)
+	show := filepath.Join(p.AllowedRoots[0], "Show")
+	inv.Files = inv.Files[:1]
+	inv.Files[0].ItemID, inv.Files[0].ObservedRoot = "movie", filepath.Dir(inv.Files[0].Path)
+	item := siloapi.Item{ID: "movie", Type: "movie"}
+	p.Overrides = map[string]string{"1/movie/-1/" + show: inv.Files[0].Path}
+	_, want := oldResolve(p, inv, item, nil)
+	if _, e := p.Resolve(inv, item, nil); e == nil || len(want) != 1 || e.Error() != want[0].Error() {
+		t.Fatalf("got %v, want %v", e, want)
+	}
+}
+
+// Some filesystems find .nomedia when the folder lists .NOMEDIA, so a listing
+// rules a name out only when no entry matches it in any case.
+func TestListedIgnoresCase(t *testing.T) {
+	dir := t.TempDir()
+	if e := os.WriteFile(filepath.Join(dir, ".NoMedia"), nil, 0644); e != nil {
+		t.Fatal(e)
+	}
+	entries, e := os.ReadDir(dir)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if !listed(entries, noMediaFile) || listed(entries, ignoreFile) {
+		t.Fatal("wrong names found in the listing")
+	}
+}

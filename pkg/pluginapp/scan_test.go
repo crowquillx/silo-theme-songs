@@ -2,23 +2,48 @@ package pluginapp
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
 
-// The seasons of a series share one read of its folders. Whatever changes
-// after that read, publishing proves the folders again and writes nothing.
-func TestFolderChangedAfterScanIsNotPublished(t *testing.T) {
-	changes := map[string]func(show string) error{
-		"unknown video":     func(show string) error { return os.WriteFile(filepath.Join(show, "Season 02", "new.mkv"), nil, 0644) },
-		"catalog file gone": func(show string) error { return os.Remove(filepath.Join(show, "Season 02", "e1.mkv")) },
-		"symlink":           func(show string) error { return os.Symlink(show, filepath.Join(show, "link")) },
-		"ignore file":       func(show string) error { return os.WriteFile(filepath.Join(show, ".nomedia"), nil, 0644) },
+// folderChanges are the changes that make a series folder unsafe to write to,
+// and what a run then says about each season.
+var folderChanges = map[string]struct {
+	change         func(show string) error
+	action, reason string
+}{
+	"unknown video": {func(show string) error { return os.WriteFile(filepath.Join(show, "Season 02", "new.mkv"), nil, 0644) },
+		"refused", "unknown video beneath media owner"},
+	"catalog file gone": {func(show string) error { return os.Remove(filepath.Join(show, "Season 02", "e1.mkv")) },
+		"refused", "missing or offline catalog file"},
+	"symlink": {func(show string) error { return os.Symlink(show, filepath.Join(show, "link")) },
+		"deferred", "symlink found beneath media owner: link; Silo does not list it yet, so the next run tries again"},
+	"ignore file": {func(show string) error { return os.WriteFile(filepath.Join(show, ".nomedia"), nil, 0644) },
+		"refused", "media owner is excluded by Silo's ignore files"},
+}
+
+func rowsWith(r Report, season int, action, reason string) int {
+	n := 0
+	for _, row := range r.Rows {
+		if row.Season == season && row.Action == action && row.Reason == reason {
+			n++
+		}
 	}
-	for name, change := range changes {
-		for _, when := range []string{"before the download", "during the download"} {
+	return n
+}
+
+// The seasons of a series share one read of its folders. A change after that
+// read is found before a download starts, and one during the download before
+// publishing. Neither writes anything.
+func TestFolderChangedAfterScanIsNotPublished(t *testing.T) {
+	for name, tc := range folderChanges {
+		// The season whose Select or Fetch the folder changes in. Season 1
+		// needs nothing when season 2 is the one, so only the scan is shared.
+		for _, when := range []string{"select 1", "select 2", "download"} {
 			t.Run(name+" "+when, func(t *testing.T) {
 				ctx := context.Background()
 				silo := newFakeSilo(t, "series")
@@ -29,16 +54,25 @@ func TestFolderChangedAfterScanIsNotPublished(t *testing.T) {
 				once := func() {
 					if !changed {
 						changed = true
-						if err := change(show.dir); err != nil {
+						if err := tc.change(show.dir); err != nil {
 							t.Error(err)
 						}
 					}
 				}
-				if when == "during the download" {
+				seasons, downloads := []int{1, 2}, int32(0)
+				switch when {
+				case "download":
 					anime.onFetch = once
-				} else {
+					seasons, downloads = []int{2}, 1
+				default:
+					if when == "select 2" {
+						if err := os.WriteFile(filepath.Join(show.dir, "Season 01", "theme.mp3"), []byte("mine"), 0644); err != nil {
+							t.Fatal(err)
+						}
+						seasons = []int{2}
+					}
 					anime.onSelect = func(target Target) {
-						if target.Season != nil {
+						if target.Season != nil && strings.HasSuffix(when, fmt.Sprint(target.Season.Number)) {
 							once()
 						}
 					}
@@ -48,21 +82,66 @@ func TestFolderChangedAfterScanIsNotPublished(t *testing.T) {
 					t.Fatal(err)
 				}
 				r := s.Execute(ctx, "sync", nil)
-				if !changed || r.Downloaded != 0 || !hasAction(r.Rows, "refused") {
-					t.Fatalf("published after a change: %+v", r)
+				if !changed || r.Downloaded != 0 || anime.calls.Load() != downloads {
+					t.Fatalf("%d downloads started, %d published: %+v", anime.calls.Load(), r.Downloaded, r.Rows)
+				}
+				for _, season := range seasons {
+					if rowsWith(r, season, tc.action, tc.reason) != 1 {
+						t.Fatalf("season %d is not %s once with %q: %+v", season, tc.action, tc.reason, r.Rows)
+					}
+				}
+				if when == "download" && !hasAction(r.Rows, "refused") {
+					t.Fatalf("not refused before publishing: %+v", r.Rows)
 				}
 				for _, season := range []string{"Season 01", "Season 02"} {
 					if entries, _ := os.ReadDir(filepath.Join(show.dir, season, "theme-music")); len(entries) != 0 {
 						t.Fatalf("wrote to a changed folder: %v", entries)
 					}
 				}
-				// The first download made the run read the folders again, so
-				// season 2 is refused without one.
-				if n := anime.calls.Load(); n != 1 {
-					t.Fatalf("%d downloads", n)
-				}
 			})
 		}
+	}
+}
+
+// A season with nothing to do can still be reported from the shared scan
+// after a change, which the next run reports. Nothing is written or removed.
+func TestFolderChangedAfterScanWithNothingToDo(t *testing.T) {
+	for name, tc := range folderChanges {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			silo := newFakeSilo(t, "series")
+			show := silo.addSeries("series:1", "Show", "100")
+			season := silo.addSeason(show, 2)
+			anime := &fakeProvider{claims: map[string]bool{"series:1": true}, staged: stagedAudio(t)}
+			s, cfg := newTestServer(t, silo, &fakeProvider{}, anime)
+			if err := s.ConfigureLocal(ctx, cfg); err != nil {
+				t.Fatal(err)
+			}
+			if r := s.Execute(ctx, "sync", nil); r.Downloaded != 2 {
+				t.Fatalf("first run: %+v", r)
+			}
+			before := [][]string{themeFiles(t, season), themeFiles(t, filepath.Join(show.dir, "Season 01"))}
+			changed := false
+			anime.onSelect = func(target Target) {
+				if target.Season != nil && !changed {
+					changed = true
+					if err := tc.change(show.dir); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+			r := s.Execute(ctx, "sync", nil)
+			if !changed || rowsWith(r, 2, "discovered", "") != 1 {
+				t.Fatalf("season 2 not reported from the scan: %+v", r.Rows)
+			}
+			if next := s.Execute(ctx, "sync", nil); rowsWith(next, 2, tc.action, tc.reason) != 1 {
+				t.Fatalf("next run: %+v", next.Rows)
+			}
+			after := [][]string{themeFiles(t, season), themeFiles(t, filepath.Join(show.dir, "Season 01"))}
+			if anime.calls.Load() != 2 || !reflect.DeepEqual(before, after) {
+				t.Fatalf("%d downloads, themes %v, were %v", anime.calls.Load(), after, before)
+			}
+		})
 	}
 }
 
@@ -225,22 +304,26 @@ func (p *changingProvider) Confirm(ctx context.Context, t Target, c Candidate) (
 	return p.lookupProvider.Confirm(ctx, t, c)
 }
 
-// A theme the user adds after the scan is seen before the link is confirmed,
-// and one added while a link is replaced is seen before the download.
+// A theme or unknown video that comes after the scan is seen before the link
+// is confirmed, and a theme added while a link is replaced before the download.
 func TestThemeAddedAroundConfirmIsPreserved(t *testing.T) {
-	for _, when := range []string{"select", "confirm"} {
+	for _, when := range []string{"select", "video", "confirm"} {
 		ctx := context.Background()
 		silo := newFakeSilo(t, "movies")
 		dir := silo.addMovie("1", "Movie").dir
+		file, action := "theme.mp3", "preserved"
+		if when == "video" {
+			file, action = "new.mkv", "refused"
+		}
 		add := func() {
-			if err := os.WriteFile(filepath.Join(dir, "theme.mp3"), []byte("mine"), 0644); err != nil {
+			if err := os.WriteFile(filepath.Join(dir, file), []byte("mine"), 0644); err != nil {
 				t.Error(err)
 			}
 		}
 		p := &changingProvider{onConfirm: func() {}}
 		p.staged, p.current = stagedAudio(t), &Candidate{ID: "new", Title: "Movie", Extension: "ogg"}
 		confirms := 1
-		if when == "select" {
+		if when != "confirm" {
 			p.onSelect = func(Target) { add() }
 			confirms = 0
 		} else {
@@ -251,7 +334,7 @@ func TestThemeAddedAroundConfirmIsPreserved(t *testing.T) {
 			t.Fatal(err)
 		}
 		r := s.Execute(ctx, "sync", nil)
-		if !hasAction(r.Rows, "preserved") || p.calls.Load() != 0 || p.confirms != confirms {
+		if !hasAction(r.Rows, action) || p.calls.Load() != 0 || p.confirms != confirms {
 			t.Fatalf("added during %s: %d downloads, %d confirmed: %+v", when, p.calls.Load(), p.confirms, r.Rows)
 		}
 	}
