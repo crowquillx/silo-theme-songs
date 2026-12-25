@@ -107,7 +107,7 @@ A folder that holds a video Silo does not list for the item is left alone, since
 
 ### How themes are checked
 
-Every run checks that the themes it downloaded are still there and unchanged. It reads a theme in full when its size, inode or timestamps changed since the last full read, and otherwise about once a month (every 23 to 30 days). An edited, replaced or deleted theme is therefore noticed by the next run, while damage that leaves no trace in the file's metadata, such as a failing disk, can take a month to show up. A theme is always read in full before the plugin removes or replaces it.
+Every run checks that the themes it downloaded are still there and unchanged. It reads a theme in full when its size, inode or timestamps changed since the last full read, and otherwise about once a month (every 23 to 30 days). An edited, replaced or deleted theme is therefore noticed by the next run, while damage that leaves no trace in the file's metadata, such as a failing disk, can take a month to show up. So can an edit on a file system that does not record when a file last changed, such as FAT, if it keeps the theme's size and modification time. A theme is always read in full before the plugin removes or replaces it.
 
 ### When Silo is slow to answer
 
