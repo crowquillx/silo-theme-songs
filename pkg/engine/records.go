@@ -237,7 +237,9 @@ func (e *Engine) forget(dest destinations.Destination) error {
 // Recover resolves pending intents. A pending file whose content matches
 // becomes published; a missing one becomes a retryable failure. A removal
 // that was interrupted finishes. A record whose file cannot be read stays as
-// it is for the next run, and no failed folder holds up the others.
+// it is for the next run, and no failed folder holds up the others. A
+// missing folder can be deleted or on a disk that is not mounted, so its
+// pending records stay for ForgetDeleted's caller to judge.
 func (e *Engine) Recover(ctx context.Context) (int, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -272,17 +274,18 @@ func (e *Engine) Recover(ctx context.Context) (int, error) {
 			return count, errors.Join(append(failures, err)...)
 		}
 		owner, unlock, err := lockOwner(ctx, r.LocalPath)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
 			failures = append(failures, err)
 			continue
 		}
+		err = verifyRecord(owner, r)
 		if err == nil {
-			err = verifyRecord(owner, r)
-			if err == nil {
-				err = requireMarker(owner, e.provider, r.OwnerID)
-			}
-			unlock()
+			err = requireMarker(owner, e.provider, r.OwnerID)
 		}
+		unlock()
 		if ReadFailed(err) {
 			failures = append(failures, err)
 			continue

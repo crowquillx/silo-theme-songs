@@ -489,7 +489,7 @@ func TestRecoverContinuesPastUnusableFolders(t *testing.T) {
 	for _, r := range e.Records() {
 		got = append(got, r.Status)
 	}
-	if want := []Status{Removing, Failed, Pending, Published}; count != 1 || !slices.Equal(got, want) {
+	if want := []Status{Removing, Pending, Pending, Published}; count != 1 || !slices.Equal(got, want) {
 		t.Fatalf("recovered %d, records %v, want %v", count, got, want)
 	}
 }
