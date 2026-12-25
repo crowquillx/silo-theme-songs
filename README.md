@@ -63,6 +63,12 @@ Every run checks every item, but it asks ThemerrDB only about what may have chan
 
 Links from `url_overrides` and `direct_template` always apply at once.
 
+### Removed and private videos
+
+When YouTube says that a theme's video was removed or is private, Theme Songs remembers the link. Scheduled runs and runs for new items then skip its download and try it again after 1 day, then 2, 4, 8, 16 and 30 days. Until then the item stays in the report as `download_failed`, with the date of the next try. **Download now** tries every such link at once. **Download Theme Songs** in **Scheduled Tasks** counts as a scheduled run, also when you start it yourself.
+
+ThemerrDB is still asked for a new link on every run, and a replaced link or a new URL override is tried at once. To fix an item yourself, save another URL for it under `url_overrides`. Every other failure is tried again by the next full run, including videos blocked in your country or limited to channel members.
+
 ### Theme volume
 
 Sources release themes at very different volumes: an anime opening can be 10 dB or more louder than an old film score. **Theme volume** measures each download's loudness (EBU R128, in LUFS) and applies one fixed gain, so every theme plays at about the same level. The music's own dynamics stay intact. A theme that can't reach the level without its peaks going above −1 dBTP is raised only as far as it can go, so it stays a little quieter instead of being compressed or clipped.

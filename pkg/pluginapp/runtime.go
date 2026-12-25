@@ -614,6 +614,8 @@ type run struct {
 	// animeTargets holds the targets of each series in the current library
 	// that AnimeThemes is asked about.
 	animeTargets map[string][]Target
+	// dead holds the links whose video YouTube reported as gone.
+	dead *deadLinks
 }
 
 // extractionPaused explains a download skipped while the extractor circuit
@@ -712,6 +714,14 @@ func (s *Server) execute(ctx context.Context, mode string, only map[string][]str
 				report.Errors = append(report.Errors, e.Error())
 			}
 		}
+	}
+	r.dead = openDeadLinks(cfg.StateDir, fresh)
+	if !r.preview {
+		defer func() {
+			if e := r.dead.save(); e != nil {
+				s.log.Warn("cannot save which videos are gone", "error", e)
+			}
+		}()
 	}
 	if o, ok := general.provider.(RunObserver); ok {
 		o.BeginRun(only == nil, fresh)
@@ -1160,6 +1170,9 @@ func (s *Server) processTarget(r *run, src *source, inv siloapi.Inventory, item 
 				out.Reason = "replaces the current theme: " + replaces
 			}
 			if r.preview {
+				if note := r.dead.note(candidate); note != "" {
+					out.Reason = note
+				}
 				out.Action = "would_download"
 				report.add(out)
 				continue
@@ -1193,6 +1206,13 @@ func (s *Server) processTarget(r *run, src *source, inv siloapi.Inventory, item 
 					continue
 				}
 			}
+			// After Confirm, so that a replaced link is noticed at once.
+			if reason := r.dead.skip(candidate); reason != "" {
+				out.Action = "download_failed"
+				out.Reason = reason
+				report.add(out)
+				continue
+			}
 			s.setProgress("%s: downloading %s", taskName(r.mode), item.Title)
 			staged, err := src.provider.Fetch(ctx, candidate)
 			if provider.IsCode(err, provider.ExtractorBroken) {
@@ -1204,6 +1224,7 @@ func (s *Server) processTarget(r *run, src *source, inv siloapi.Inventory, item 
 				report.add(out)
 				continue
 			}
+			err = r.dead.learn(candidate, err)
 			if err != nil {
 				s.log.Warn("download failed", "item", item.Title, "season", sn, "error", err)
 				out.Action = "download_failed"
