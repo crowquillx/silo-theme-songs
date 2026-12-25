@@ -284,6 +284,9 @@ func (s *Scan) Resolve(season *siloapi.Season) ([]Destination, error) {
 			if _, e = os.Lstat(local); errors.Is(e, fs.ErrNotExist) {
 				continue
 			}
+			if e != nil {
+				return nil, fmt.Errorf("cannot check unclassified file %s: %w", filepath.Base(f.Path), e)
+			}
 		}
 		return nil, fmt.Errorf("unclassified file or extra cannot be excluded reliably: %s", filepath.Base(f.Path))
 	}
@@ -425,7 +428,7 @@ func (s *Scan) Resolve(season *siloapi.Season) ([]Destination, error) {
 			return nil, e
 		}
 		if e = syscall.Access(loc, 2); e != nil {
-			return nil, errors.New("theme destination is not writable")
+			return nil, fmt.Errorf("theme destination is not writable: %w", e)
 		}
 		// File ID, observed roots and catalog membership invalidate old previews.
 		sort.Slice(files, func(i, j int) bool { return files[i].ID < files[j].ID })

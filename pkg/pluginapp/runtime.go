@@ -1734,7 +1734,8 @@ func filename(name string, c Candidate, tag string) string {
 	return fmt.Sprintf("%s-%s-%s%s.%s", name, filenameID(c.ID), slug, tag, strings.ToLower(strings.TrimPrefix(c.Extension, ".")))
 }
 
-// A failed API request cannot establish that an existing destination changed.
+// A failed API request or read of the folders cannot establish that an
+// existing destination changed.
 var errDestinationChanged = errors.New("destination ownership changed since preview")
 
 func recordRevalidationFailure(report *Report, store *engine.Engine, r engine.Record, err error) {
@@ -1783,6 +1784,9 @@ func revalidate(ctx context.Context, api *siloapi.Client, c Config, old destinat
 				}
 			}
 			dests, e := c.Policy.Resolve(inv, item, season)
+			if engine.ReadFailed(e) {
+				return e
+			}
 			if e != nil {
 				return fmt.Errorf("%w: %v", errDestinationChanged, e)
 			}

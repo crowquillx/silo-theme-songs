@@ -25,6 +25,9 @@ type marker struct {
 	OwnerID  string `json:"owner_id"`
 }
 
+// openFile opens a theme or owner marker for reading. Tests replace it.
+var openFile = (*os.Root).Open
+
 // lockOwner opens an owner folder and takes its lock. Its errors name the
 // folder, since a run checks many and the bare errors do not say which.
 func lockOwner(ctx context.Context, localPath string) (*os.Root, func(), error) {
@@ -99,10 +102,18 @@ func readMarker(root *os.Root) (marker, bool, error) {
 	if errors.Is(err, os.ErrNotExist) {
 		return marker{}, false, nil
 	}
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 4096 {
+	if err != nil {
+		return marker{}, false, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > 4096 {
 		return marker{}, false, errors.New("invalid owner marker")
 	}
-	data, err := root.ReadFile(ownerMarker)
+	f, err := openFile(root, ownerMarker)
+	if err != nil {
+		return marker{}, false, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(f)
 	if err != nil {
 		return marker{}, false, err
 	}

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/crowquillx/silo-theme-songs/pkg/destinations"
@@ -42,7 +43,7 @@ func (e *Engine) MarkAttempt(dest destinations.Destination, filename string, sca
 }
 
 // MarkDiscovered requires the catalog's observed owner and filename-derived
-// title. A checksum mismatch protects the file.
+// title. A checksum mismatch protects the file; a failed read does not.
 func (e *Engine) MarkDiscovered(dest destinations.Destination, filename, observedOwnerID, observedTitle string) (Record, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -71,10 +72,12 @@ func (e *Engine) MarkDiscovered(dest destinations.Destination, filename, observe
 		return Record{}, err
 	}
 	if err := verifyRecord(owner, r); err != nil {
-		r.Status = Protected
-		r.Updated = time.Now().UTC()
-		e.state.Records[i] = r
-		_ = e.save()
+		if !ReadFailed(err) {
+			r.Status = Protected
+			r.Updated = time.Now().UTC()
+			e.state.Records[i] = r
+			_ = e.save()
+		}
 		return Record{}, err
 	}
 	if r.Status == Discovered {
@@ -164,13 +167,15 @@ func (e *Engine) Check(ctx context.Context, dest destinations.Destination) ([]Re
 
 // Recover resolves pending intents. A pending file whose content matches
 // becomes published; a missing one becomes a retryable failure. A removal
-// that was interrupted finishes.
+// that was interrupted finishes. A record whose file cannot be read stays as
+// it is for the next run, and the others are still resolved.
 func (e *Engine) Recover(ctx context.Context) (int, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.closed {
 		return 0, errors.New("engine closed")
 	}
+	var unread error
 	for i := 0; i < len(e.state.Records); {
 		if e.state.Records[i].Status != Removing {
 			i++
@@ -184,7 +189,10 @@ func (e *Engine) Recover(ctx context.Context) (int, error) {
 		if len(e.state.Records) == n {
 			// A changed file is now protected; anything else is retried.
 			if err != nil && e.state.Records[i].Status == Removing {
-				return 0, err
+				if !ReadFailed(err) {
+					return 0, errors.Join(unread, err)
+				}
+				unread = errors.Join(unread, err)
 			}
 			i++
 		}
@@ -198,14 +206,22 @@ func (e *Engine) Recover(ctx context.Context) (int, error) {
 			return count, err
 		}
 		owner, unlock, err := lockOwner(ctx, r.LocalPath)
+		if ReadFailed(err) {
+			unread = errors.Join(unread, err)
+			continue
+		}
 		if err != nil {
-			return count, err
+			return count, errors.Join(unread, err)
 		}
 		err = verifyRecord(owner, r)
 		if err == nil {
 			err = requireMarker(owner, e.provider, r.OwnerID)
 		}
 		unlock()
+		if ReadFailed(err) {
+			unread = errors.Join(unread, err)
+			continue
+		}
 		if errors.Is(err, os.ErrNotExist) {
 			r.Status = Failed
 		} else if err != nil {
@@ -220,13 +236,13 @@ func (e *Engine) Recover(ctx context.Context) (int, error) {
 			return count, saveErr
 		}
 	}
-	return count, nil
+	return count, unread
 }
 
 // Restore returns stale records to published once the caller proves the
 // exact destination again. The owner marker and file content must still
-// match; otherwise the records become protected. Protected records stay
-// protected.
+// match; otherwise the records become protected. Records whose file cannot be
+// read stay stale. Protected records stay protected.
 func (e *Engine) Restore(ctx context.Context, owner destinations.Destination) (int, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -234,6 +250,7 @@ func (e *Engine) Restore(ctx context.Context, owner destinations.Destination) (i
 		return 0, errors.New("engine closed")
 	}
 	count := 0
+	var unread error
 	for i := range e.state.Records {
 		if err := ctx.Err(); err != nil {
 			return count, err
@@ -251,6 +268,10 @@ func (e *Engine) Restore(ctx context.Context, owner destinations.Destination) (i
 			err = verifyRecord(locked, r)
 		}
 		unlock()
+		if ReadFailed(err) {
+			unread = errors.Join(unread, err)
+			continue
+		}
 		r.Updated = time.Now().UTC()
 		if err != nil {
 			r.Status = Protected
@@ -265,7 +286,16 @@ func (e *Engine) Restore(ctx context.Context, owner destinations.Destination) (i
 			return count, err
 		}
 	}
-	return count, nil
+	return count, unread
+}
+
+// ReadFailed reports whether err is the system failing to read a file or
+// folder, for example for lack of memory or because a disk is offline. That
+// proves nothing about the content, so the next run checks it again. A path
+// that is missing or no longer a folder is a change instead.
+func ReadFailed(err error) bool {
+	var errno syscall.Errno
+	return errors.As(err, &errno) && errno != syscall.ENOENT && errno != syscall.ENOTDIR && errno != syscall.ELOOP
 }
 
 // verifyRecord reads a theme in full and compares it with its record.
@@ -292,11 +322,14 @@ func openTheme(owner *os.Root, r Record) (*os.File, error) {
 	if !info.Mode().IsRegular() || info.Size() != r.Size {
 		return nil, fmt.Errorf("managed theme changed: %s", r.Filename)
 	}
-	return theme.Open(r.Filename)
+	return openFile(theme, r.Filename)
 }
 
 func verifyContent(f *os.File, r Record) error {
 	hash, n, err := checksumReader(f)
+	if ReadFailed(err) {
+		return err
+	}
 	if err != nil || n != r.Size || hash != r.Checksum {
 		return errors.New("managed theme checksum changed")
 	}
@@ -305,7 +338,7 @@ func verifyContent(f *os.File, r Record) error {
 
 // Remove deletes a published or discovered theme the engine manages and
 // forgets it. A file whose content changed is not deleted: its record
-// becomes protected instead.
+// becomes protected instead. A file that cannot be read stays as it is.
 func (e *Engine) Remove(ctx context.Context, rec Record) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -392,8 +425,12 @@ func (e *Engine) drop(i int) error {
 	return nil
 }
 
-// protect keeps a file whose owner or content changed and returns why.
+// protect keeps a file whose owner or content changed and returns why. A
+// failed read is only returned.
 func (e *Engine) protect(i int, cause error) error {
+	if ReadFailed(cause) {
+		return cause
+	}
 	e.state.Records[i].Status = Protected
 	e.state.Records[i].Updated = time.Now().UTC()
 	if err := e.save(); err != nil {

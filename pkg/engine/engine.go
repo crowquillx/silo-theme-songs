@@ -307,7 +307,10 @@ func checksumFile(path string) (string, int64, error) {
 func checksumReader(r io.Reader) (string, int64, error) {
 	h := sha256.New()
 	n, err := io.Copy(h, io.LimitReader(r, maxAudioBytes+1))
-	if err != nil || n > maxAudioBytes {
+	if err != nil {
+		return "", n, err
+	}
+	if n > maxAudioBytes {
 		return "", n, errors.New("audio checksum failed")
 	}
 	return hex.EncodeToString(h.Sum(nil)), n, nil
@@ -378,9 +381,11 @@ func (e *Engine) PublishAudio(ctx context.Context, dest destinations.Destination
 				return Record{}, err
 			}
 			if err := verifyRecord(owner, r); err != nil {
-				r.Status = Protected
-				e.state.Records[i] = r
-				_ = e.save()
+				if !ReadFailed(err) {
+					r.Status = Protected
+					e.state.Records[i] = r
+					_ = e.save()
+				}
 				return Record{}, err
 			}
 			return r, nil
@@ -410,9 +415,11 @@ func (e *Engine) PublishAudio(ctx context.Context, dest destinations.Destination
 		switch r.Status {
 		case Discovered:
 			if err := verifyRecord(owner, r); err != nil {
-				r.Status = Protected
-				e.state.Records[i] = r
-				_ = e.save()
+				if !ReadFailed(err) {
+					r.Status = Protected
+					e.state.Records[i] = r
+					_ = e.save()
+				}
 				return Record{}, err
 			}
 			owned[r.Filename] = r
