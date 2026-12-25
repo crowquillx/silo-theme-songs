@@ -192,9 +192,9 @@ type Server struct {
 	// keepAliveEvery while a run lasts; see hostKeepAlive.
 	keepAlive      func(context.Context) error
 	keepAliveEvery time.Duration
-	// libs is the last library list read from client, at libsAt, for the
-	// status page to show while Silo is slow to answer. libsRead is the page's
-	// read under way, if any.
+	// libs is the last library list read from client, by a read that started
+	// at libsAt, for the status page to show while Silo is slow to answer.
+	// libsRead is the page's read under way, if any.
 	libs     []siloapi.Library
 	libsAt   time.Time
 	libsRead *libraryRead
@@ -678,6 +678,7 @@ func (s *Server) execute(ctx context.Context, mode string, only map[string][]str
 		report.Errors = append(report.Errors, e.Error())
 		r.preview = true
 	}
+	started := time.Now().UTC()
 	libs, e := api.Libraries(ctx)
 	if e != nil {
 		report.State = "prerequisite_failed"
@@ -686,7 +687,7 @@ func (s *Server) execute(ctx context.Context, mode string, only map[string][]str
 	}
 	// The client cannot change during a run, as that needs s.work.
 	s.mu.Lock()
-	s.libs, s.libsAt = libs, time.Now().UTC()
+	s.keepLibrariesLocked(libs, started)
 	s.mu.Unlock()
 	if limits, ok, e := api.ProfileLimits(ctx); e != nil {
 		s.log.Warn("profile limits unavailable", "error", e)

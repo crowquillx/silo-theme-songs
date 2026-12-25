@@ -106,15 +106,6 @@ func lists(body, id string) bool {
 	return strings.Contains(body, `name="library" value="`+id+`"`)
 }
 
-func eventually(t *testing.T, what string, ok func() bool) {
-	t.Helper()
-	for deadline := time.Now().Add(3 * time.Second); !ok(); time.Sleep(time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting: %s", what)
-		}
-	}
-}
-
 func (s *Server) readingLibraries() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -384,5 +375,18 @@ func TestReportKeepsOnlyShownRows(t *testing.T) {
 	}
 	if cap(r.Rows) > 2*displayRows {
 		t.Fatalf("the report holds %d rows in memory", cap(r.Rows))
+	}
+}
+
+// A page's read can start before a run's and end after it. Its list is the
+// older one then.
+func TestSlowPageReadKeepsNewerLibraries(t *testing.T) {
+	var s Server
+	early := time.Now().UTC()
+	late := early.Add(time.Second)
+	s.keepLibrariesLocked([]siloapi.Library{{ID: "new"}}, late)
+	s.keepLibrariesLocked([]siloapi.Library{{ID: "old"}}, early)
+	if len(s.libs) != 1 || s.libs[0].ID != "new" || !s.libsAt.Equal(late) {
+		t.Fatalf("kept %+v of %v", s.libs, s.libsAt)
 	}
 }

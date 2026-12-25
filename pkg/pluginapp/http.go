@@ -281,7 +281,7 @@ func (s *Server) readLibrariesLocked() *libraryRead {
 	ctx, cancel := context.WithTimeout(s.jobCtx, interactiveTimeout)
 	read := &libraryRead{done: make(chan struct{}), cancel: cancel}
 	s.libsRead = read
-	api := s.client
+	api, started := s.client, time.Now().UTC()
 	go func() {
 		defer cancel()
 		read.libs, read.err = api.Libraries(ctx)
@@ -290,13 +290,21 @@ func (s *Server) readLibrariesLocked() *libraryRead {
 		if s.libsRead == read {
 			s.libsRead = nil
 			if read.err == nil {
-				s.libs, s.libsAt = read.libs, time.Now().UTC()
+				s.keepLibrariesLocked(read.libs, started)
 			}
 		}
 		s.mu.Unlock()
 		close(read.done)
 	}()
 	return read
+}
+
+// keepLibrariesLocked keeps a library list for the page, unless the one it has
+// is from a read that started later. The caller holds s.mu.
+func (s *Server) keepLibrariesLocked(libs []siloapi.Library, started time.Time) {
+	if !started.Before(s.libsAt) {
+		s.libs, s.libsAt = libs, started
+	}
 }
 
 // dropLibrariesLocked forgets the library list and ends a read of it, so the
@@ -333,11 +341,11 @@ func (s *Server) applyLibraries(ctx context.Context, checked, shown []string, st
 	}
 	libsCtx, cancelLibs := context.WithTimeout(ctx, interactiveTimeout)
 	defer cancelLibs()
+	started := time.Now().UTC()
 	libs, err := api.Libraries(libsCtx)
 	if err != nil {
 		return err
 	}
-	readAt := time.Now().UTC()
 	var skipped []string
 	for _, l := range libs {
 		if !siloapi.Eligible(l) || slices.Contains(checked, l.ID) {
@@ -373,7 +381,7 @@ func (s *Server) applyLibraries(ctx context.Context, checked, shown []string, st
 	// The new settings dropped the list. The one just read is still right
 	// when they are for the same server and account.
 	if s.cfg.siloURL == old.siloURL && s.cfg.APIKey == old.APIKey && s.cfg.ProfileID == old.ProfileID {
-		s.libs, s.libsAt = libs, readAt
+		s.keepLibrariesLocked(libs, started)
 	}
 	s.mu.Unlock()
 	return nil
