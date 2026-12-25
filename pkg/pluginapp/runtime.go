@@ -758,6 +758,11 @@ func (s *Server) execute(ctx context.Context, mode string, only map[string][]str
 	// The fix is a setting outside Silo, so the run does not count as the
 	// day's full run and the next hourly check tries again.
 	unwritable := false
+	// A run for new items checks the themes in their folders first and the
+	// other themes of these libraries after its downloads, so that a new theme
+	// does not wait for them.
+	first := map[string]bool{}
+	var rest []siloapi.Library
 	for _, lib := range selected {
 		if only != nil && only[lib.ID] == nil {
 			continue
@@ -823,9 +828,21 @@ func (s *Server) execute(ctx context.Context, mode string, only map[string][]str
 		}
 		read[lib.ID] = ids
 		if !r.preview {
-			for _, src := range sources {
-				s.maintain(r, src, lib.ID)
+			want := func(rec engine.Record) bool { return rec.LibraryID == lib.ID }
+			folders := map[string]bool{}
+			if only != nil {
+				folders = itemFolders(cfg.Policy, inv, sources)
+				rest = append(rest, lib)
+				// Libraries can share a folder, so these can be the themes of
+				// another library in this run.
+				want = func(rec engine.Record) bool {
+					return only[rec.LibraryID] != nil && folders[rec.LocalPath] && !first[rec.LocalPath]
+				}
 			}
+			for _, src := range sources {
+				s.maintain(r, src, want)
+			}
+			maps.Copy(first, folders)
 		}
 		inv.Index()
 		if anime != nil {
@@ -838,6 +855,20 @@ func (s *Server) execute(ctx context.Context, mode string, only map[string][]str
 			}
 			s.setProgress("%s: checking %s, %d of %d items, %d downloaded", taskName(mode), lib.Name, i, len(inv.Items), report.Downloaded)
 			s.processItem(r, inv, item, general, anime)
+		}
+	}
+	for _, lib := range rest {
+		s.setProgress("%s: checking the other themes in %s, %d downloaded", taskName(mode), lib.Name, report.Downloaded)
+		for _, src := range sources {
+			if ctx.Err() == nil {
+				s.maintain(r, src, func(rec engine.Record) bool { return rec.LibraryID == lib.ID && !first[rec.LocalPath] })
+			}
+		}
+		if ctx.Err() != nil {
+			// The items stay unread, so the next run for new items repeats
+			// the checks this one did not finish.
+			report.State = "cancelled"
+			return
 		}
 	}
 	if unwritable {
@@ -1408,9 +1439,36 @@ func rereadItem(r *run, inv siloapi.Inventory, item siloapi.Item, season *siloap
 // stampSaveEvery is how often maintain saves what it has read so far.
 var stampSaveEvery = 5 * time.Minute
 
-// maintain rechecks a library's published themes: their files, their
-// destinations, and whether Silo lists them yet.
-func (s *Server) maintain(r *run, src *source, library string) {
+// itemFolders returns the local folders whose themes matter to the items of
+// inv: every folder above one of their files, which includes each folder a
+// theme of theirs can go to, and the folders of the themes they already have.
+func itemFolders(p destinations.Policy, inv siloapi.Inventory, sources []*source) map[string]bool {
+	folders, seen := map[string]bool{}, map[string]bool{}
+	for _, f := range inv.Files {
+		for dir := filepath.Dir(f.Path); !seen[dir]; dir = filepath.Dir(dir) {
+			seen[dir] = true
+			if local, err := p.Local(dir); err == nil {
+				folders[local] = true
+			}
+		}
+	}
+	items := map[string]bool{}
+	for _, item := range inv.Items {
+		items[item.ID] = true
+	}
+	for _, src := range sources {
+		for _, rec := range src.engine.Records() {
+			if items[rec.Destination.ItemID] {
+				folders[rec.LocalPath] = true
+			}
+		}
+	}
+	return folders
+}
+
+// maintain rechecks the published themes that want selects: their files,
+// their destinations, and whether Silo lists them yet.
+func (s *Server) maintain(r *run, src *source, want func(engine.Record) bool) {
 	store, report := src.engine, r.report
 	saveStamps := func() {
 		if e := store.SaveStamps(); e != nil {
@@ -1419,13 +1477,13 @@ func (s *Server) maintain(r *run, src *source, library string) {
 		}
 	}
 	saved := time.Now()
-	checked := map[string]bool{}
+	checked := map[[2]string]bool{}
 	for _, rec := range store.Records() {
-		if rec.LibraryID != library || rec.Status == engine.Failed {
+		if !want(rec) || rec.Status == engine.Failed {
 			continue
 		}
-		if !checked[rec.LocalPath] {
-			checked[rec.LocalPath] = true
+		if folder := [2]string{rec.LibraryID, rec.LocalPath}; !checked[folder] {
+			checked[folder] = true
 			if _, e := store.Check(r.ctx, rec.Destination); e != nil {
 				report.Errors = append(report.Errors, e.Error())
 			}
@@ -1451,7 +1509,7 @@ func (s *Server) maintain(r *run, src *source, library string) {
 		}
 	}
 	saveStamps()
-	s.checkDiscovery(r, src, library)
+	s.checkDiscovery(r, src, want)
 }
 
 func discoveryBackoff(attempts int) time.Duration {
@@ -1460,9 +1518,9 @@ func discoveryBackoff(attempts int) time.Duration {
 
 // checkDiscovery marks published themes Silo now lists, and asks Silo again
 // to scan the others, with growing waits between checks.
-func (s *Server) checkDiscovery(r *run, src *source, library string) {
+func (s *Server) checkDiscovery(r *run, src *source, want func(engine.Record) bool) {
 	for _, rec := range src.engine.Records() {
-		if rec.LibraryID != library || rec.Status != engine.Published {
+		if !want(rec) || rec.Status != engine.Published {
 			continue
 		}
 		if time.Since(rec.LastAttempt) < discoveryBackoff(rec.Attempts) {
