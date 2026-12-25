@@ -195,3 +195,25 @@ func TestProvenanceNamesTheMappedAniDBID(t *testing.T) {
 		t.Fatalf("candidates %+v, %v", got, e)
 	}
 }
+
+func TestInvalidManualMappingIsReported(t *testing.T) {
+	dir := t.TempDir()
+	writeState(t, dir, map[string]string{"anibridge-v3.json": fallbackFixture})
+	cfg, _ := json.Marshal(ProviderConfig{ManualMappings: map[string][]string{"tvdb_show:1000:s1": {"anidb:42"}, "tvdb_show:1000:s2": {}}})
+	p, e := New(pluginapp.Config{StateDir: dir, FFprobe: "ffprobe", AnimeProvider: cfg})
+	if e != nil {
+		t.Fatal(e)
+	}
+	a := p.(*Adapter)
+	useSaved(a)
+	target := season("1000", "", 1)
+	if claimed, e := a.Claims(context.Background(), []pluginapp.Target{target}); e != nil || !claimed {
+		t.Fatalf("Claims = %v, %v", claimed, e)
+	}
+	if _, e := a.Select(context.Background(), target); e == nil || !strings.Contains(e.Error(), "tvdb_show:1000:s1: invalid manual AniDB ID") {
+		t.Fatalf("error = %v", e)
+	}
+	if got, e := a.Select(context.Background(), season("1000", "", 2)); e != nil || len(got) != 0 {
+		t.Fatalf("season turned off: %+v, %v", got, e)
+	}
+}

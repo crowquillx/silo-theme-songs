@@ -460,11 +460,16 @@ func (a *Adapter) resolve(t pluginapp.Target) (mapping.Result, error) {
 		if p.id == "" {
 			continue
 		}
-		if ids, ok := a.config.ManualMappings[mapKey(p.kind, p.id, n)]; ok {
+		key := mapKey(p.kind, p.id, n)
+		if ids, ok := a.config.ManualMappings[key]; ok {
 			if len(ids) == 0 {
 				return mapping.Result{Status: mapping.Missing, Reason: "manual mapping disabled"}, nil
 			}
-			return r.Resolve(mapping.Query{Provider: p.kind, ID: p.id, Season: n, ManualAniDBIDs: ids}), nil
+			got := r.Resolve(mapping.Query{Provider: p.kind, ID: p.id, Season: n, ManualAniDBIDs: ids})
+			if got.Status == mapping.Missing {
+				return mapping.Result{}, fmt.Errorf("manual mapping %s: %s", key, got.Reason)
+			}
+			return got, nil
 		}
 	}
 	results := []mapping.Result{}
@@ -537,11 +542,9 @@ func (a *Adapter) Claims(ctx context.Context, targets []pluginapp.Target) (bool,
 		if t.Season == nil {
 			continue
 		}
-		mapped, e := a.resolve(t)
-		if e != nil {
-			return false, e
-		}
-		if mapped.Status != mapping.Missing {
+		// An invalid manual mapping still claims the series, so that Select
+		// reports it for its season and the others get their themes.
+		if mapped, e := a.resolve(t); e != nil || mapped.Status != mapping.Missing {
 			return true, nil
 		}
 	}
