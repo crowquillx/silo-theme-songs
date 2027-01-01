@@ -164,7 +164,7 @@ The binary is `bin/plugin`. `bin/plugin preview CONFIG.json` and `bin/plugin syn
 
 ## Acknowledgments
 
-- [ThemerrDB](https://github.com/LizardByte/ThemerrDB) for theme sources.
+- [ThemerrDB](https://github.com/Themerr/ThemerrDB) for theme sources.
 - [AnimeThemes](https://animethemes.moe/) for anime theme metadata and audio.
 - [animap](https://github.com/cplieger/animap), [AniBridge](https://github.com/anibridge/anibridge-mappings) and [Anime-Lists](https://github.com/Anime-Lists/anime-lists) for anime mappings. animap's data is made available under the [Open Database License (ODbL) 1.0](https://opendatacommons.org/licenses/odbl/1-0/) and its contents under the [Database Contents License (DbCL) 1.0](https://opendatacommons.org/licenses/dbcl/1-0/); see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md#animap-data) for its notice.
 - [yt-dlp](https://github.com/yt-dlp/yt-dlp), [Deno](https://deno.com/) and [FFmpeg](https://ffmpeg.org/) for audio extraction and conversion.
